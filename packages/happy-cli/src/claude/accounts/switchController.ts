@@ -315,8 +315,13 @@ export type AccountSwitchController = {
    * everywhere, no candidate) the turn is left to end on its own.
    */
   handleMidTurnRejection(info: { windowId: string | null; resetsAt: number | null }): Promise<boolean>;
-  /** Holds message dispatch while every account is exhausted (parking) */
-  waitIfParked(signal: AbortSignal): Promise<void>;
+  /**
+   * Holds message dispatch while every account is exhausted (parking).
+   * Resolves true when it actually held. Parking ends at the EARLIEST reset
+   * of any account, so the account the session is on may still be cooling
+   * down: the caller must decide the account again before dispatching.
+   */
+  waitIfParked(signal: AbortSignal): Promise<boolean>;
 };
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -850,10 +855,13 @@ export function createAccountSwitchController(opts: {
     }
   };
 
-  const waitIfParked = async (signal: AbortSignal): Promise<void> => {
+  const waitIfParked = async (signal: AbortSignal): Promise<boolean> => {
+    let held = false;
     while (parkedUntil > Date.now() && !signal.aborted) {
+      held = true;
       await abortableSleep(Math.min(parkedUntil - Date.now(), 30_000), signal);
     }
+    return held;
   };
 
   return { epoch: () => epochCounter, noteUsageLimits, noteModel, maybeSwitchAtTurnBoundary, handleMidTurnRejection, waitIfParked };

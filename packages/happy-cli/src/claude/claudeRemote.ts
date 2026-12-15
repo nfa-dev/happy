@@ -37,7 +37,12 @@ export async function claudeRemote(opts: {
 
     // Dynamic parameters
     nextMessage: () => Promise<{ message: MessageParam['content'], mode: EnhancedMode } | null>,
-    onReady: (status?: 'failed') => void | Promise<void>,
+    /**
+     * A turn's result arrived. `rateLimited`: the API rejected the turn with a
+     * rate limit (result is_error with api_error_status 429) — it ended without
+     * running the instruction to a conclusion of its own.
+     */
+    onReady: (status?: 'failed', info?: { rateLimited?: boolean }) => void | Promise<void>,
     isAborted: (toolCallId: string) => boolean,
 
     // Callbacks
@@ -379,9 +384,15 @@ export async function claudeRemote(opts: {
                     isCompactCommand = false;
                 }
 
-                // Send ready event
+                // Send ready event. A rate-limited turn ends like any other
+                // (subtype success, is_error, api_error_status 429): say so,
+                // so the launcher can run the instruction again elsewhere.
+                const rateLimited = message.is_error === true
+                    && 'api_error_status' in message && message.api_error_status === 429;
                 if (providerAuthFailed) {
                     await opts.onReady('failed');
+                } else if (rateLimited) {
+                    await opts.onReady(undefined, { rateLimited: true });
                 } else {
                     await opts.onReady();
                 }

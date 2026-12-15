@@ -356,6 +356,30 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // result landed before our abort, the instruction already ran to some
         // conclusion and re-running it could duplicate side effects.
         let resultReceivedSinceDispatch = true;
+        // ...except a result that is itself the rate-limit rejection (429). That
+        // turn ran nothing to a conclusion, yet its result used to stop the
+        // re-injection and the instruction was lost (2026-12-04 22:30: sent to
+        // team2, still cooling down, switched to default after the 429 result).
+        // It is dispatched again once the session can run it: after an account
+        // switch, or when parking ends. Without either it is not repeated on the
+        // account that just rejected it.
+        let rateLimitedInstruction: { message: MessageParam['content']; mode: EnhancedMode } | null = null;
+        const queueRateLimitedRetry = (why: string): boolean => {
+            const retry = rateLimitedInstruction;
+            rateLimitedInstruction = null;
+            if (!retry || pending) {
+                return false;
+            }
+            if (reinjectCount >= MAX_REINJECTIONS_PER_INSTRUCTION) {
+                session.client.sendSessionEvent({ type: 'message', message: `Instruction was rate-limited ${MAX_REINJECTIONS_PER_INSTRUCTION} times across accounts — automatic retry stopped. Send it again to retry.` });
+                return false;
+            }
+            reinjectCount++;
+            pending = retry;
+            messageBuffer.addMessage(`Retrying the rate-limited instruction (${why})...`, 'status');
+            session.client.sendSessionEvent({ type: 'message', message: `Retrying the rate-limited instruction (${why}).` });
+            return true;
+        };
 
         // Track session ID to detect when it actually changes
         // This prevents context loss when mode changes (permission mode, model, etc.)
@@ -418,12 +442,31 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             accountSwitch.noteModel(pending.mode.model);
                         }
                         if (await accountSwitch.maybeSwitchAtTurnBoundary()) {
+                            queueRateLimitedRetry('account switched');
                             restoreSessionCrons('account switch', 'The account switch');
                             return null;
                         }
                         // Every account exhausted: hold dispatch (instructions
                         // keep queueing) until the earliest reset or an abort.
-                        await accountSwitch.waitIfParked(controller.signal);
+                        // That reset may be another account's: decide the
+                        // account again after each hold, or the instruction goes
+                        // to the account still cooling down (2026-12-04: parked
+                        // until default freed at 22:30, team2 blocked to 22:40).
+                        let held = false;
+                        while (await accountSwitch.waitIfParked(controller.signal)) {
+                            held = true;
+                            if (controller.signal.aborted) {
+                                break;
+                            }
+                            if (await accountSwitch.maybeSwitchAtTurnBoundary()) {
+                                queueRateLimitedRetry('account switched after parking');
+                                restoreSessionCrons('account switch', 'The account switch');
+                                return null;
+                            }
+                        }
+                        if (held && !controller.signal.aborted) {
+                            queueRateLimitedRetry('rate limit lifted');
+                        }
                         if (pending) {
                             let p = pending;
                             pending = null;
@@ -511,6 +554,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
                             lastDispatched = dispatch;
                             resultReceivedSinceDispatch = false;
+                            rateLimitedInstruction = null; // a new instruction supersedes the rejected one
                             return lastDispatched;
                         }
 
@@ -586,15 +630,16 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         logger.debug('[remote]: Session reset');
                         session.clearSessionId();
                     },
-                    onReady: async (status) => {
+                    onReady: async (status, info) => {
                         resultReceivedSinceDispatch = true;
+                        rateLimitedInstruction = info?.rateLimited && lastDispatched ? lastDispatched : null;
                         // Enqueued, not sent: the turn-end lands behind the turn's
                         // own messages rather than overtaking them. The flush below
                         // then delivers both before an auth-failed turn is handed
                         // back, so the failure is on the wire in order.
                         closeTurnOrdered(status ?? 'completed', 'result');
                         if (status === 'failed') await messageQueue.flush();
-                        if (status !== 'failed' && !pending && session.queue.size() === 0) {
+                        if (status !== 'failed' && !info?.rateLimited && !pending && session.queue.size() === 0) {
                             session.api.push().sendSessionNotification({
                                 kind: 'done',
                                 metadata: session.client.getMetadata(),
@@ -626,7 +671,10 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         // The rejected turn still delivered its result before the
                         // abort landed — the account is switched, but re-running
                         // the instruction could duplicate completed side effects.
-                        logger.debug('[remote]: account switch restart without re-injection (turn already produced a result)');
+                        // A result that was the 429 itself ran nothing: retry it.
+                        if (!queueRateLimitedRetry('account switched')) {
+                            logger.debug('[remote]: account switch restart without re-injection (turn already produced a result)');
+                        }
                     } else if (lastDispatched && reinjectCount < MAX_REINJECTIONS_PER_INSTRUCTION) {
                         reinjectCount++;
                         pending = lastDispatched;

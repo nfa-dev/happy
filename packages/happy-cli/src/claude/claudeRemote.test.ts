@@ -112,6 +112,22 @@ describe('claudeRemote', () => {
         expect(query).toHaveBeenCalledWith(expect.objectContaining({ options: expect.objectContaining({ resume: 'fixture-session' }) }));
     });
 
+    it('marks a turn the API rejected with a rate limit, and only that one', async () => {
+        // The shape CLI 2.1.287 gives a 5h-limit turn (2026-10-26 capture): subtype success, is_error, 429
+        const limited = await runMessages([
+            { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.floor(Date.now() / 1000) + 3600 } },
+            { type: 'assistant', error: 'rate_limit', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: "You've hit your session limit · resets 10:40pm" }] } },
+            { type: 'result', subtype: 'success', is_error: true, api_error_status: 429, result: "You've hit your session limit · resets 10:40pm" },
+        ]);
+        expect(limited.onReady.mock.calls).toEqual([[undefined, { rateLimited: true }]]);
+        expect(limited.onCompletionEvent).not.toHaveBeenCalled();
+        // Other API errors (a missing model, 404) and plain failures are not rate limits
+        const notFound = await runMessages([{ type: 'result', subtype: 'success', is_error: true, api_error_status: 404, result: 'model not found' }]);
+        expect(notFound.onReady.mock.calls).toEqual([[]]);
+        const ok = await runMessages([{ type: 'result', subtype: 'success', is_error: false, api_error_status: null, result: 'Done' }]);
+        expect(ok.onReady.mock.calls).toEqual([[]]);
+    });
+
     it('does not interpret ordinary assistant text or a successful result as an auth failure', async () => {
         const callbacks = await runMessages([
             { ...authAssistant, error: undefined },
