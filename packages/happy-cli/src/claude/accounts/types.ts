@@ -73,6 +73,17 @@ export const ClaudeAccountSwitchSchema = z.object({
     /** Max auto-switches per rolling 24h across all sessions; 0 = unlimited */
     maxSwitchesPer24h: z.number().default(0),
   }).default({ noReturnWithinSec: 300, maxSwitchesPer24h: 0 }),
+  /**
+   * Renewing Claude logins before they end (loginRenewal.ts). A login ends
+   * about 28 days after it was approved, however often its token refreshes.
+   */
+  loginRenewal: z.object({
+    /** The daemon shows a desktop notification about logins ending within leadDays */
+    enabled: z.boolean().default(true),
+    leadDays: z.number().int().min(1).max(14).default(3),
+    /** The daemon also opens the renewal guide page, once a day on weekdays 09:00-19:00 */
+    autoOpen: z.boolean().default(true),
+  }).default({ enabled: true, leadDays: 3, autoOpen: true }),
 });
 
 export type ClaudeAccountSwitchSettings = z.infer<typeof ClaudeAccountSwitchSchema>;

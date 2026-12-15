@@ -18,6 +18,7 @@ function registry(accounts: ClaudeAccount[], overrides: Partial<ClaudeAccountSwi
     activeAccountId: null,
     lastUsedIndex: 0,
     guard: { noReturnWithinSec: 300, maxSwitchesPer24h: 12 },
+    loginRenewal: { enabled: true, leadDays: 3, autoOpen: true },
     ...overrides,
   };
 }

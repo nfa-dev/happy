@@ -27,6 +27,9 @@ import { ensureAccountDir, verifyAccountLinks } from '@/claude/accounts/dirs';
 import { migrateLegacyAccountLayout } from '@/claude/accounts/migrate';
 import { clearAccountUsageState, modelScopeLabel, readUsageCache, type CachedAccountUsage } from '@/claude/accounts/usageCache';
 import type { ClaudeAccount } from '@/claude/accounts/types';
+import { loginDeadline, readAccountLogin } from '@/claude/accounts/loginStore';
+import { DAY_MS, formatDeadline, orgLabel, outcomeMessage, readExpectedIdentity, updateRenewalState } from '@/claude/accounts/loginRenewal';
+import { renewWithGuide } from '@/claude/accounts/renewGuide';
 
 const ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 
@@ -72,6 +75,12 @@ export async function handleAccountsCommand(args: string[]): Promise<void> {
     case 'auto':
       await handleAuto(args.slice(1));
       break;
+    case 'renew':
+      await handleRenew(args.slice(1));
+      break;
+    case 'renewal':
+      await handleRenewal(args.slice(1));
+      break;
     default:
       console.error(chalk.red(`Unknown accounts subcommand: ${subcommand}`));
       showAccountsHelp();
@@ -88,6 +97,14 @@ ${chalk.bold('Usage:')}
   happy accounts list                        Show accounts and which one is active
   happy accounts use <id>                    Make new sessions run under this account
   happy accounts login <id>                  (Re-)login an existing account
+  happy accounts renew <id>                  Renew a login before it ends: a local guide page names
+                                             the organization to pick and opens the Claude login
+                                             beside it; the new login is kept only if it is for
+                                             the same organization as the current one
+  happy accounts renewal [on|off]            Show or toggle login renewal reminders (daemon)
+       [--lead-days <1..14>]                 Remind this many days before a login ends (default 3)
+       [--auto-open on|off]                  Also open the guide page, once a day on weekdays
+                                             09:00-19:00 (default on)
   happy accounts remove <id>                 Unregister an account (files are kept)
   happy accounts auto [on|off]               Show or toggle automatic switching
        [--threshold <0..1>]                  Default 0.85. auto/round-robin/dynamic: 5h utilization
@@ -164,6 +181,16 @@ function formatUsage(usage: CachedAccountUsage | undefined): string {
   return chalk.gray(` · ${parts.join(' ')} (${ageMin < 1 ? 'just now' : `${ageMin}m ago`})`);
 }
 
+/** " · login ends 12/26 02:09 (in 10d)": gray, yellow inside the renewal lead window, red once ended */
+export function formatLoginEnds(deadline: number | null, leadDays: number, now = Date.now()): string {
+  if (deadline === null) return '';
+  const left = deadline - now;
+  if (left <= 0) return chalk.red(` · login ended ${formatDeadline(deadline)}`);
+  const inText = left >= DAY_MS ? `${Math.floor(left / DAY_MS)}d` : `${Math.max(1, Math.floor(left / 3600_000))}h`;
+  const text = ` · login ends ${formatDeadline(deadline)} (in ${inText})`;
+  return left <= leadDays * DAY_MS ? chalk.yellow(text) : chalk.gray(text);
+}
+
 async function handleList(): Promise<void> {
   const registry = await readAccountRegistry();
   const active = getActiveAccount(registry);
@@ -188,7 +215,8 @@ async function handleList(): Promise<void> {
       .join('');
     const disabled = account.enabled ? '' : chalk.gray(' · disabled');
     const usage = formatUsage(usageCache.accounts[account.id]);
-    console.log(`  ${marker} ${name}${label} — ${credentials}${cooldown}${modelCooldowns}${disabled}${usage}`);
+    const ends = formatLoginEnds(loginDeadline((await readAccountLogin(account).catch(() => null))?.raw), registry.loginRenewal.leadDays);
+    console.log(`  ${marker} ${name}${label} — ${credentials}${ends}${cooldown}${modelCooldowns}${disabled}${usage}`);
     console.log(chalk.gray(`      ${accountConfigDir(account) ?? defaultClaudeConfigDir() + ' (machine default)'}`));
   }
   if (linkProblems.length > 0) {
@@ -303,6 +331,74 @@ async function handleLogin(args: string[]): Promise<void> {
     }));
   }
   console.log(loggedIn ? chalk.green(`\n✓ Account '${id}' logged in`) : chalk.yellow('\n⚠️  Login did not complete'));
+}
+
+async function handleRenew(args: string[]): Promise<void> {
+  const id = args[0];
+  if (!id) {
+    console.error(chalk.red('Usage: happy accounts renew <id>'));
+    process.exit(1);
+  }
+  const registry = await readAccountRegistry();
+  const account = findAccount(registry, id);
+  if (!account) {
+    console.error(chalk.red(`Unknown account '${id}'. See: happy accounts list`));
+    process.exit(1);
+  }
+  const expected = readExpectedIdentity(account);
+  console.log(chalk.blue(`\nRenewing the Claude login of '${id}'...`));
+  console.log(expected?.orgName || expected?.orgUuid
+    ? chalk.bold(`  On the login page, pick: ${orgLabel(expected)}`)
+    : chalk.yellow('  The organization of the current login is unknown: whichever you pick is kept.'));
+  const outcome = await renewWithGuide(account, {
+    onGuideUrl: (url) => {
+      console.log(chalk.gray(`  A guide page opens in the browser (${url}).`));
+      console.log(chalk.gray('  Press its button to open the Claude login beside it. The current login stays in place until the new one is checked.\n'));
+    },
+  });
+  await updateRenewalState(id, { lastResult: outcome.result, lastFinishedAt: Date.now(), deadlineAfter: outcome.deadlineAfter ?? null });
+  const message = outcomeMessage(id, outcome);
+  const color = outcome.result === 'renewed' ? chalk.green : chalk.yellow;
+  console.log(color(`\n${outcome.result === 'renewed' ? '✓' : '⚠️ '} ${message.title}`));
+  console.log(chalk.gray(`  ${message.body}`));
+  if (outcome.result === 'renewed' && outcome.deadlineBefore) {
+    console.log(chalk.gray(`  Was ending ${formatDeadline(outcome.deadlineBefore)}.`));
+  }
+  if (outcome.result !== 'renewed') process.exitCode = 1;
+}
+
+async function handleRenewal(args: string[]): Promise<void> {
+  const mode = args[0] && !args[0].startsWith('--') ? args[0] : undefined;
+  if (mode && mode !== 'on' && mode !== 'off') {
+    console.error(chalk.red('Usage: happy accounts renewal [on|off] [--lead-days <1..14>] [--auto-open on|off]'));
+    process.exit(1);
+  }
+  const leadIndex = args.indexOf('--lead-days');
+  const leadDays = leadIndex >= 0 ? Number(args[leadIndex + 1]) : undefined;
+  if (leadDays !== undefined && !(Number.isInteger(leadDays) && leadDays >= 1 && leadDays <= 14)) {
+    console.error(chalk.red('--lead-days must be an integer from 1 to 14'));
+    process.exit(1);
+  }
+  const openIndex = args.indexOf('--auto-open');
+  const autoOpen = openIndex >= 0 ? args[openIndex + 1] : undefined;
+  if (autoOpen !== undefined && autoOpen !== 'on' && autoOpen !== 'off') {
+    console.error(chalk.red('--auto-open must be on or off'));
+    process.exit(1);
+  }
+  const registry = await updateAccountRegistry((r) => ({
+    ...r,
+    loginRenewal: {
+      enabled: mode ? mode === 'on' : r.loginRenewal.enabled,
+      leadDays: leadDays ?? r.loginRenewal.leadDays,
+      autoOpen: autoOpen ? autoOpen === 'on' : r.loginRenewal.autoOpen,
+    },
+  }));
+  const s = registry.loginRenewal;
+  console.log(`Login renewal: ${s.enabled ? chalk.green('on') : chalk.gray('off')} · remind ${s.leadDays} day(s) before a login ends · auto-open: ${s.autoOpen ? 'on' : 'off'}`);
+  console.log(chalk.gray('  The daemon shows a desktop notification every 12 hours inside that window and, with'));
+  console.log(chalk.gray('  auto-open, opens the guide page once a day on weekdays 09:00-19:00. Machines without a'));
+  console.log(chalk.gray('  desktop do not watch.'));
+  console.log(chalk.gray('  Renew any time with: happy accounts renew <id>'));
 }
 
 async function handleRemove(args: string[]): Promise<void> {
