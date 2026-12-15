@@ -35,7 +35,7 @@ import type { ClaudeAccount } from './types';
 const USAGE_API_URL = 'https://api.anthropic.com/api/oauth/usage';
 const OAUTH_TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
 /** Claude Code's public OAuth client id (PKCE flow — not a secret) */
-const OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+export const OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 /** Refresh this far before expiresAt so an in-flight usage fetch never races expiry */
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 const FETCH_TIMEOUT_MS = 8_000;

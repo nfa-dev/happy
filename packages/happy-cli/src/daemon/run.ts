@@ -37,6 +37,7 @@ import {
 import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, shouldForwardDaemonPermissionMode } from './spawnModeArgs';
 import { hasPersistedProcessConflict, isPidAlive, machineBootTimeMs } from './sessionLiveness';
+import { startLoginRenewalWatch } from '@/claude/accounts/loginRenewalWatch';
 
 /** Shell-escape a string for safe interpolation into tmux commands. */
 function shellescape(s: string): string {
@@ -1023,6 +1024,9 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<void> 
     // Create API client
     const api = await ApiClient.create(credentials);
 
+    // Remind about Claude logins that end soon and open the renewal guide — loginRenewalWatch.ts
+    const stopLoginRenewalWatch = startLoginRenewalWatch();
+
     // Get or create machine
     const machine = await api.getOrCreateMachine({
       machineId,
@@ -1184,6 +1188,8 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<void> 
     // Setup signal handlers
     const cleanupAndShutdown = async (source: 'happy-app' | 'happy-cli' | 'os-signal' | 'exception', errorMessage?: string) => {
       logger.debug(`[DAEMON RUN] Starting proper cleanup (source: ${source}, errorMessage: ${errorMessage})...`);
+
+      stopLoginRenewalWatch();
 
       // Clear health check interval
       if (restartOnStaleVersionAndHeartbeat) {
