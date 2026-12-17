@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { accountUtilization, cooldownLooksSpurious, dynamicScore, modelCooldownActive, selectNextAccount, worthBalancing, type SelectionInput } from './switchController';
+import { accountUtilization, cooldownHealBelowPct, cooldownLooksSpurious, dynamicScore, modelCooldownActive, selectNextAccount, worthBalancing, type SelectionInput } from './switchController';
 import type { ClaudeAccount, ClaudeAccountSwitchSettings } from './types';
 import type { CachedAccountUsage, SwitchEvent } from './usageCache';
 
@@ -346,6 +346,19 @@ describe('cooldownLooksSpurious', () => {
   it('never heals an inactive or expired cooldown', () => {
     expect(cooldownLooksSpurious(account('default'), usage(32, 13), NOW, THRESHOLD)).toBe(false);
     expect(cooldownLooksSpurious(cooled({ cooldownUntil: NOW - 1 }), usage(32, 13), NOW, THRESHOLD)).toBe(false);
+  });
+});
+
+describe('cooldownHealBelowPct', () => {
+  it('is the switch threshold for the threshold strategies, a 5h level', () => {
+    expect(cooldownHealBelowPct(registry([], { strategy: 'auto', switchThreshold: 0.85 }))).toBe(85);
+    expect(cooldownHealBelowPct(registry([], { strategy: 'round-robin', switchThreshold: 0.7 }))).toBe(70);
+    expect(cooldownHealBelowPct(registry([], { strategy: 'dynamic', switchThreshold: 0.95 }))).toBe(95);
+  });
+
+  it('under balance, where the threshold is a gap between accounts, is the default 5h level', () => {
+    expect(cooldownHealBelowPct(registry([], { strategy: 'balance', switchThreshold: 0.05 }))).toBe(85);
+    expect(cooldownHealBelowPct(registry([], { strategy: 'balance', switchThreshold: 0.3 }))).toBe(85);
   });
 });
 
