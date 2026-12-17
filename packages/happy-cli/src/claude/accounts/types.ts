@@ -23,6 +23,14 @@ export const ClaudeAccountSchema = z.object({
    * (~/.claude or whatever CLAUDE_CONFIG_DIR the user's shell provides).
    */
   configDir: z.string().nullable().default(null),
+  /**
+   * Whether automatic switching may move a session onto this account, and the
+   * balance strategy start one on it. false leaves it out of both while its
+   * login is still renewed and its usage tracked; `accounts use` still runs new
+   * sessions on it, pinning them there (pinnedAccount in registry.ts). The key
+   * keeps its old name so that happy processes started before an upgrade,
+   * which drop unknown keys whenever they rewrite accounts.json, keep it too.
+   */
   enabled: z.boolean().default(true),
   /** Epoch ms until which the account is rate-limited (set by auto-switch, Phase 2+) */
   cooldownUntil: z.number().nullable().default(null),
@@ -63,7 +71,10 @@ export const ClaudeAccountSwitchSchema = z.object({
    */
   switchThreshold: z.number().min(0).max(1).default(0.85),
   accounts: z.array(ClaudeAccountSchema).default([]),
-  /** Account new sessions run under. `null` = default account. */
+  /**
+   * Account new sessions run under. `null` = default account. Naming an account
+   * left out of automatic switching, it is a pin set by `accounts use`.
+   */
   activeAccountId: z.string().nullable().default(null),
   /** Round-robin cursor (Phase 2) */
   lastUsedIndex: z.number().default(0),

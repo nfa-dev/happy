@@ -71,15 +71,17 @@ export function isHappyManagedConfigDir(dir: string): boolean {
   return isWithinDir(dir, accountsRootDir()) || isWithinDir(dir, legacyAccountsRootDir());
 }
 
+/** A dir path in comparable form: ~ expanded, no trailing separator, case- and separator-insensitive on Windows */
+function comparablePath(pathValue: string): string {
+  const expanded = expandHome(pathValue).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? expanded.toLowerCase().replaceAll('/', '\\') : expanded;
+}
+
 /** Whether `dir` is `root` or lies inside it (case- and separator-insensitive on Windows) */
 export function isWithinDir(dir: string, root: string): boolean {
-  const normalize = (p: string) => {
-    const expanded = expandHome(p).replace(/[\\/]+$/, '');
-    return process.platform === 'win32' ? expanded.toLowerCase().replaceAll('/', '\\') : expanded;
-  };
   const separator = process.platform === 'win32' ? '\\' : '/';
-  const candidate = normalize(dir);
-  const normalizedRoot = normalize(root);
+  const candidate = comparablePath(dir);
+  const normalizedRoot = comparablePath(root);
   return candidate === normalizedRoot || candidate.startsWith(normalizedRoot + separator);
 }
 
@@ -246,6 +248,52 @@ export function findAccount(registry: ClaudeAccountSwitchSettings, id: string): 
 export function getActiveAccount(registry: ClaudeAccountSwitchSettings): ClaudeAccount {
   const active = registry.activeAccountId ? findAccount(registry, registry.activeAccountId) : undefined;
   return active ?? findAccount(registry, DEFAULT_ACCOUNT_ID)!;
+}
+
+/**
+ * The account `happy accounts use` pinned new sessions to, if any: one left
+ * out of automatic switching (enabled: false) that activeAccountId names.
+ * Automatic selection never picks such an account, so only `use` puts it
+ * there. A null activeAccountId (the default login by absence) is never a pin;
+ * `use` stores 'default' by id when it pins the default login.
+ */
+export function pinnedAccount(registry: ClaudeAccountSwitchSettings): ClaudeAccount | null {
+  const account = registry.activeAccountId ? findAccount(registry, registry.activeAccountId) : undefined;
+  return account && !account.enabled ? account : null;
+}
+
+/**
+ * activeAccountId for when no manual choice applies anymore (a pin released,
+ * the active account left out of automatic switching or removed): null, the
+ * default login, while it takes part in automatic switching, else the first
+ * account that does and has a login. The balance strategy then picks among
+ * those at session start anyway.
+ */
+export function autoStartAccountId(registry: ClaudeAccountSwitchSettings): string | null {
+  if (findAccount(registry, DEFAULT_ACCOUNT_ID)?.enabled !== false) {
+    return null;
+  }
+  return registry.accounts.find(a => a.enabled && hasClaudeCredentials(a))?.id ?? null;
+}
+
+/**
+ * The registered account this process runs as, read from the CLAUDE_CONFIG_DIR
+ * it applied (applyActiveAccountToEnv at start, applyAccountConfigDirToEnv on
+ * a switch). activeAccountId cannot tell: `accounts use` and other sessions
+ * move it while this one keeps its account. No override, or one the user
+ * provided, is the machine default; an account dir that is no longer
+ * registered gives undefined.
+ */
+export function accountRunningInEnv(registry: ClaudeAccountSwitchSettings): ClaudeAccount | undefined {
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  if (dir) {
+    const target = comparablePath(dir);
+    const match = registry.accounts.find(a => a.configDir != null && comparablePath(a.configDir) === target);
+    if (match) {
+      return match;
+    }
+  }
+  return !dir || !isHappyManagedConfigDir(dir) ? findAccount(registry, DEFAULT_ACCOUNT_ID) : undefined;
 }
 
 /** Resolved config dir for an account; null = leave the machine default alone */

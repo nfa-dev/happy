@@ -55,6 +55,8 @@ function writeFixture(fable: { a: number; b: number }, settings: { strategy?: st
     backoff: {},
     switches: [],
   }));
+  // The session runs on a, as applyActiveAccountToEnv leaves it at session start
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'a');
 }
 
 function registryAccount(id: string): Record<string, any> {

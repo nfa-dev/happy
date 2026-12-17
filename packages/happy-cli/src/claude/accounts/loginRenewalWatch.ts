@@ -9,8 +9,10 @@
  * page naming the next one. The login page itself only opens when the user
  * presses the guide's button.
  *
- * Removed accounts are not in the registry and are never touched. Machines
- * without a desktop (pods, CLAUDE_CODE_OAUTH_TOKEN sessions) do not watch.
+ * Every registered account is watched, those left out of automatic switching
+ * (enabled: false) included: they stay logged in for manual use. Removed
+ * accounts are not in the registry and are never touched. Machines without a
+ * desktop (pods, CLAUDE_CODE_OAUTH_TOKEN sessions) do not watch.
  */
 
 import { logger } from '@/ui/logger';
@@ -61,7 +63,7 @@ export async function renewalTick(deps: WatchDeps, running: boolean): Promise<{ 
   if (!settings.enabled) return null;
   const now = deps.now();
   const entries: { account: ClaudeAccount; deadline: number | null }[] = [];
-  for (const account of registry.accounts.filter((a) => a.enabled)) {
+  for (const account of registry.accounts) {
     const login = await deps.readLogin(account).catch(() => null);
     entries.push({ account, deadline: loginDeadline(login?.raw) });
   }
