@@ -15,29 +15,20 @@
  * Tokens: claude refreshes credentials only for the account it is RUNNING as,
  * so an inactive account's access token eventually expires and its usage can
  * no longer be polled — which starves the balance strategy of candidate data
- * and glues sessions to the current account. To prevent that, file-based
- * credentials past their expiresAt are refreshed here with the stored refresh
- * token and persisted back to .credentials.json (same shape claude writes).
- * Keychain-only credentials are never refreshed — a rotated refresh token
- * that we cannot write back would invalidate the stored login.
+ * and glues sessions to the current account. readOAuthAccessToken
+ * (tokenRefresh.ts) refreshes an expired token, file or keychain, the way
+ * claude does and under claude's own locks.
  */
 
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { logger } from '@/ui/logger';
 import { withFileLock } from '@/utils/fileLock';
-import { accountConfigDir, accountsRootDir, defaultClaudeConfigDir } from './registry';
+import { accountsRootDir } from './registry';
+import { readOAuthAccessToken } from './tokenRefresh';
 import type { ClaudeAccount } from './types';
 
 const USAGE_API_URL = 'https://api.anthropic.com/api/oauth/usage';
-const OAUTH_TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
-/** Claude Code's public OAuth client id (PKCE flow — not a secret) */
-export const OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
-/** Refresh this far before expiresAt so an in-flight usage fetch never races expiry */
-const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
 export const FETCH_TTL_MS = 300_000;
 const BACKOFF_BASE_SEC = 30;
@@ -262,164 +253,6 @@ export function usageFetchDue(cache: UsageCacheFile, accountId: string, nowMs: n
   if (backoffActive(cache.backoff[accountId], nowMs)) return false;
   const usage = cache.accounts[accountId];
   return !usage || nowMs - usage.fetchedAt > FETCH_TTL_MS || usage.fetchedAt < minFetchedAt;
-}
-
-// ─── Credential access (read-only) ───────────────────────────────────────────
-
-/**
- * Keychain service claude stores a non-default config dir's login under on
- * macOS. Derived from the config dir path, so moving an account dir orphans
- * the login unless the item is copied to the new path's service (migrate.ts).
- */
-export function keychainService(configDir: string): string {
-  const digest = createHash('sha256').update(configDir).digest('hex');
-  return `Claude Code-credentials-${digest.slice(0, 8)}`;
-}
-
-/** Account attribute of claude's keychain items */
-export const KEYCHAIN_ACCOUNT = process.env.USER ?? 'claude-code-user';
-
-function readKeychainToken(service: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(
-      'security',
-      ['find-generic-password', '-a', KEYCHAIN_ACCOUNT, '-w', '-s', service],
-      { timeout: 3000 },
-      (error, stdout) => {
-        if (error) {
-          resolve(null);
-          return;
-        }
-        try {
-          const cred = JSON.parse(stdout.trim());
-          const token = cred?.claudeAiOauth?.accessToken;
-          resolve(typeof token === 'string' && token.length > 0 ? token : null);
-        } catch {
-          resolve(null);
-        }
-      }
-    );
-  });
-}
-
-type FileOAuthCredentials = {
-  accessToken: string;
-  refreshToken: string | null;
-  expiresAt: number | null;
-};
-
-async function readCredentialsFile(credentialsPath: string): Promise<{ raw: any; oauth: FileOAuthCredentials } | null> {
-  try {
-    const raw = JSON.parse(await readFile(credentialsPath, 'utf8'));
-    const node = raw?.claudeAiOauth;
-    const accessToken = node?.accessToken;
-    if (typeof accessToken !== 'string' || accessToken.length === 0) return null;
-    return {
-      raw,
-      oauth: {
-        accessToken,
-        refreshToken: typeof node.refreshToken === 'string' && node.refreshToken.length > 0 ? node.refreshToken : null,
-        expiresAt: typeof node.expiresAt === 'number' && Number.isFinite(node.expiresAt) ? node.expiresAt : null,
-      },
-    };
-  } catch {
-    return null;
-  }
-}
-
-function tokenLooksLive(oauth: FileOAuthCredentials, now: number): boolean {
-  return oauth.expiresAt == null || oauth.expiresAt - TOKEN_EXPIRY_MARGIN_MS > now;
-}
-
-/**
- * Refresh expired file-based credentials with the stored refresh token and
- * persist the result back to .credentials.json (preserving sibling fields,
- * same shape claude writes). Locked across happy processes; re-checks after
- * acquiring the lock so concurrent sessions converge on a single refresh —
- * refresh tokens may rotate, and a double-spend would invalidate the login.
- * Returns a usable access token, or null when the refresh is impossible/fails
- * (the caller's backoff handles retry pacing).
- */
-async function refreshFileCredentials(credentialsPath: string, accountId: string): Promise<string | null> {
-  return await withFileLock(credentialsPath + '.happy-refresh.lock', async () => {
-    const current = await readCredentialsFile(credentialsPath);
-    if (!current) return null;
-    if (tokenLooksLive(current.oauth, Date.now())) return current.oauth.accessToken; // another session won the race
-    if (!current.oauth.refreshToken) {
-      logger.debug(`[usageCache] '${accountId}' token expired and no refresh token on file — re-login needed`);
-      return null;
-    }
-    const response = await fetch(OAUTH_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: current.oauth.refreshToken,
-        client_id: OAUTH_CLIENT_ID,
-      }),
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      logger.debug(`[usageCache] token refresh failed for '${accountId}': HTTP ${response.status}`);
-      return null;
-    }
-    const tokenData = await response.json() as any;
-    const accessToken = tokenData?.access_token;
-    if (typeof accessToken !== 'string' || accessToken.length === 0) {
-      logger.debug(`[usageCache] token refresh for '${accountId}' returned no access_token`);
-      return null;
-    }
-    const updated = {
-      ...current.raw,
-      claudeAiOauth: {
-        ...current.raw.claudeAiOauth,
-        accessToken,
-        refreshToken: typeof tokenData.refresh_token === 'string' && tokenData.refresh_token.length > 0
-          ? tokenData.refresh_token
-          : current.oauth.refreshToken,
-        expiresAt: typeof tokenData.expires_in === 'number'
-          ? Date.now() + tokenData.expires_in * 1000
-          : current.oauth.expiresAt,
-      },
-    };
-    const tmpFile = credentialsPath + '.happy-refresh.tmp';
-    await writeFile(tmpFile, JSON.stringify(updated, null, 2));
-    await rename(tmpFile, credentialsPath);
-    logger.debug(`[usageCache] refreshed expired OAuth token for '${accountId}'`);
-    return accessToken;
-  });
-}
-
-/**
- * Extract a usable OAuth access token for an account. File first (refreshing
- * it when expired — see refreshFileCredentials); on macOS fall back to the
- * keychain (per-dir hashed service, plus the plain global service for the
- * default account only, so one login's token never stands in for another's).
- */
-export async function readOAuthAccessToken(account: ClaudeAccount): Promise<string | null> {
-  const configDir = accountConfigDir(account) ?? defaultClaudeConfigDir();
-  const credentialsPath = join(configDir, '.credentials.json');
-  if (existsSync(credentialsPath)) {
-    const cred = await readCredentialsFile(credentialsPath);
-    if (cred) {
-      if (tokenLooksLive(cred.oauth, Date.now())) return cred.oauth.accessToken;
-      try {
-        const refreshed = await refreshFileCredentials(credentialsPath, account.id);
-        if (refreshed) return refreshed;
-      } catch (e) {
-        logger.debug(`[usageCache] token refresh errored for '${account.id}'`, e);
-      }
-      return null; // expired and unrefreshable — don't offer a token that will 401
-    }
-  }
-  if (process.platform === 'darwin') {
-    const fromHashed = await readKeychainToken(keychainService(configDir));
-    if (fromHashed) return fromHashed;
-    if (accountConfigDir(account) === null) {
-      return await readKeychainToken('Claude Code-credentials');
-    }
-  }
-  return null;
 }
 
 // ─── Polling ──────────────────────────────────────────────────────────────────

@@ -75,7 +75,7 @@ async function harness({ platform, approval, url, hang }: {
   url?: string;
   hang?: boolean;
 }) {
-  const { keychainService } = await import('./usageCache');
+  const { keychainService } = await import('./loginStore');
   const keychain = fakeKeychain();
   const profiles = new Map<string, { uuid: string; name: string }>([['at-old15', ORG_ALPHA], ['at-old49', ORG_BETA]]);
   const calls = { spawned: [] as { args: string[]; env: NodeJS.ProcessEnv }[], opened: [] as string[], revoked: [] as string[], killed: 0 };
@@ -186,7 +186,7 @@ describe('pure helpers', () => {
 describe('loginStore', () => {
   it('reads the file first, then the dir keychain item, and the plain item only for the machine default', async () => {
     const { readLoginAt, PLAIN_KEYCHAIN_SERVICE } = await import('./loginStore');
-    const { keychainService } = await import('./usageCache');
+    const { keychainService } = await import('./loginStore');
     const keychain = fakeKeychain();
     const deps = { platform: 'darwin' as const, keychain: keychain.ops };
     const dir = join(root, 'team2');
@@ -248,7 +248,7 @@ describe('renewAccountLogin', () => {
 
   it('on macOS moves the approved login into the account keychain item and drops the temporary one', async () => {
     const { renewAccountLogin } = await import('./loginRenewal');
-    const { keychainService } = await import('./usageCache');
+    const { keychainService } = await import('./loginStore');
     const h = await harness({ platform: 'darwin', approval: { org: ORG_BETA, token: 'new49', deadline: NOW + 28 * DAY } });
     const service = keychainService(team2.configDir!);
     h.keychain.items.set(service, JSON.stringify(login('old49', NOW + DAY, { mcpOAuth: { keep: 1 } })));
@@ -286,7 +286,7 @@ describe('renewAccountLogin', () => {
 
   it('puts the current login back and revokes the new one when the keychain stores a cut-off value', async () => {
     const { renewAccountLogin, outcomeMessage } = await import('./loginRenewal');
-    const { keychainService } = await import('./usageCache');
+    const { keychainService } = await import('./loginStore');
     const h = await harness({ platform: 'darwin', approval: { org: ORG_BETA, token: 'new49' + 'x'.repeat(400), deadline: NOW + 28 * DAY } });
     const service = keychainService(team2.configDir!);
     const before = JSON.stringify(login('old49', NOW + DAY, { mcpOAuth: { keep: 1 } }));
