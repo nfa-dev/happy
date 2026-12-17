@@ -51,6 +51,9 @@ export const ClaudeAccountSchema = z.object({
 
 export type ClaudeAccount = z.infer<typeof ClaudeAccountSchema>;
 
+/** switchThreshold unless set: the 5h level of the threshold strategies */
+export const DEFAULT_SWITCH_THRESHOLD = 0.85;
+
 export const ClaudeAccountSwitchSchema = z.object({
   /** Master switch for automatic switching (Phase 2). Manual `accounts use` works regardless. */
   enabled: z.boolean().default(false),
@@ -69,7 +72,7 @@ export const ClaudeAccountSwitchSchema = z.object({
    * A session running a model capped on its own weekly window (Fable) applies
    * either meaning to that window instead of 5h/7d.
    */
-  switchThreshold: z.number().min(0).max(1).default(0.85),
+  switchThreshold: z.number().min(0).max(1).default(DEFAULT_SWITCH_THRESHOLD),
   accounts: z.array(ClaudeAccountSchema).default([]),
   /**
    * Account new sessions run under. `null` = default account. Naming an account

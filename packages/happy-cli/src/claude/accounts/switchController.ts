@@ -56,7 +56,7 @@ import {
   updateAccountRegistry,
 } from './registry';
 import { syncMcpServersToAccountDir, syncUserConfigToAccountDir } from './dirs';
-import type { ClaudeAccount, ClaudeAccountSwitchSettings } from './types';
+import { DEFAULT_SWITCH_THRESHOLD, type ClaudeAccount, type ClaudeAccountSwitchSettings } from './types';
 import {
   flushUsageRefresh,
   modelScopeFor,
@@ -96,23 +96,36 @@ type TrackedWindow = {
 
 /**
  * A cooldown is spurious when usage data fetched AFTER it was recorded shows
- * the account clearly under the switch threshold. Guards against cooldowns
- * poisoned by another account's late rate-limit events (a rejected turn's
- * Layer 1 flush landing after the switch): a genuinely exhausted account
- * reports ~100% utilization, so it never heals early.
+ * the account's 5h window clearly below healBelowPct (cooldownHealBelowPct)
+ * and its weekly window not spent. Guards against cooldowns poisoned by
+ * another account's late rate-limit events (a rejected turn's Layer 1 flush
+ * landing after the switch): a genuinely exhausted account reports ~100%
+ * utilization, so it never heals early.
  */
 export function cooldownLooksSpurious(
   account: ClaudeAccount,
   cached: CachedAccountUsage | undefined,
   now: number,
-  thresholdPct: number
+  healBelowPct: number
 ): boolean {
   if (account.cooldownUntil == null || account.cooldownUntil <= now) return false;
   if (!cached || now - cached.fetchedAt > FRESH_FOR_DYNAMIC_MS) return false;
   if (account.cooldownSetAt != null && cached.fetchedAt < account.cooldownSetAt) return false;
-  if (!cached.fiveHour || cached.fiveHour.utilization >= thresholdPct) return false;
+  if (!cached.fiveHour || cached.fiveHour.utilization >= healBelowPct) return false;
   if (cached.sevenDay && cached.sevenDay.utilization >= 100) return false;
   return true;
+}
+
+/**
+ * The 5h level under which fresh usage proves a cooldown spurious. The
+ * threshold strategies use their switch threshold, itself a 5h level. Under
+ * balance the threshold is the utilization gap between accounts, often a few
+ * points: read as a 5h level it let almost no cooldown heal, so a poisoned one
+ * held an account until its reset, hours or days away. The level the
+ * threshold strategies default to stands in.
+ */
+export function cooldownHealBelowPct(registry: ClaudeAccountSwitchSettings): number {
+  return (registry.strategy === 'balance' ? DEFAULT_SWITCH_THRESHOLD : registry.switchThreshold) * 100;
 }
 
 export function dynamicScore(usage: CachedAccountUsage | undefined, now: number, modelScope: string | null = null): number {
@@ -559,8 +572,8 @@ export function createAccountSwitchController(opts: {
       }
       await flushUsageRefresh();
       cache = await readUsageCache();
-      const thresholdPct = registry.switchThreshold * 100;
-      const spurious = cooled.filter(a => cooldownLooksSpurious(a, cache.accounts[a.id], now, thresholdPct));
+      const healBelowPct = cooldownHealBelowPct(registry);
+      const spurious = cooled.filter(a => cooldownLooksSpurious(a, cache.accounts[a.id], now, healBelowPct));
       if (spurious.length > 0) {
         const ids = new Set(spurious.map(a => a.id));
         await updateAccountRegistry(r => ({
@@ -739,7 +752,7 @@ export function createAccountSwitchController(opts: {
         scheduleUsageRefresh([current], current.cooldownSetAt ?? 0);
         await flushUsageRefresh();
         const refreshed = await readUsageCache();
-        if (cooldownLooksSpurious(current, refreshed.accounts[current.id], now, thresholdPct)) {
+        if (cooldownLooksSpurious(current, refreshed.accounts[current.id], now, cooldownHealBelowPct(registry))) {
           await updateAccountRegistry(r => ({
             ...r,
             accounts: r.accounts.map(a => a.id === current.id ? { ...a, cooldownUntil: null, cooldownSetAt: null } : a),
