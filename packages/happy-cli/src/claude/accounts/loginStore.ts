@@ -6,22 +6,36 @@
  * named after the config dir (keychainService), the plain
  * "Claude Code-credentials" item for the machine default.
  *
- * Only login renewal (loginRenewal.ts) writes through this module: it swaps in
- * a login the user has just approved for the same organization, keeping the
- * siblings. Everything else in happy keeps reading only.
+ * Two parts of happy write through this module, both keeping the siblings:
+ * login renewal (loginRenewal.ts) swaps in a login the user has just approved
+ * for the same organization, and the token refresh (tokenRefresh.ts) saves
+ * the tokens of an account nobody runs. Everything else only reads.
  */
 
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withFileLock } from '@/utils/fileLock';
 import { accountConfigDir, defaultClaudeConfigDir } from './registry';
-import { KEYCHAIN_ACCOUNT, keychainService } from './usageCache';
 import type { ClaudeAccount } from './types';
 
 /** Keychain item of the machine-default login when no CLAUDE_CONFIG_DIR is set */
 export const PLAIN_KEYCHAIN_SERVICE = 'Claude Code-credentials';
+
+/**
+ * Keychain service claude stores a non-default config dir's login under on
+ * macOS. Derived from the config dir path, so moving an account dir orphans
+ * the login unless the item is copied to the new path's service (migrate.ts).
+ */
+export function keychainService(configDir: string): string {
+  const digest = createHash('sha256').update(configDir).digest('hex');
+  return `Claude Code-credentials-${digest.slice(0, 8)}`;
+}
+
+/** Account attribute of claude's keychain items */
+export const KEYCHAIN_ACCOUNT = process.env.USER ?? 'claude-code-user';
 
 export type LoginLocation =
   | { kind: 'file'; path: string }
@@ -122,8 +136,8 @@ function parseLogin(text: string | null): Record<string, any> | null {
 /**
  * The login claude stored for a config dir: the file first, then on macOS the
  * dir's keychain item, then (only when `includePlain`, i.e. the machine
- * default) the plain item. Mirrors usageCache.readOAuthAccessToken, so one
- * login is never taken for another's.
+ * default) the plain item, so one login is never taken for another's. The
+ * token for usage polling is read through it too (tokenRefresh.ts).
  */
 export async function readLoginAt(
   configDir: string,
@@ -149,6 +163,18 @@ export function readAccountLogin(account: ClaudeAccount, deps: LoginStoreDeps = 
   return readLoginAt(dir ?? defaultClaudeConfigDir(), { includePlain: dir === null }, deps);
 }
 
+/** The login at a known location with its text as stored, or null when the location holds none */
+export async function readLoginText(
+  location: LoginLocation,
+  deps: LoginStoreDeps = defaultLoginStoreDeps,
+): Promise<{ text: string; raw: Record<string, any> } | null> {
+  const text = location.kind === 'file'
+    ? await readFile(location.path, 'utf8').catch(() => null)
+    : await deps.keychain.read(location.service);
+  const raw = parseLogin(text);
+  return text !== null && raw ? { text, raw } : null;
+}
+
 /** Epoch ms the login's refresh token stops working (claude 2.1.3xx stores it), or null */
 export function loginDeadline(raw: Record<string, any> | null | undefined): number | null {
   const value = raw?.claudeAiOauth?.refreshTokenExpiresAt;
@@ -162,7 +188,7 @@ export function mergeLogin(live: Record<string, any>, fresh: Record<string, any>
 
 /**
  * Replace a stored login. The file goes through temp file + rename (0600)
- * under the same lock usageCache's token refresh takes, so the two never
+ * under the same lock tokenRefresh's file refresh takes, so the two never
  * interleave.
  */
 export async function writeLogin(location: LoginLocation, raw: Record<string, any>, deps: LoginStoreDeps = defaultLoginStoreDeps): Promise<void> {

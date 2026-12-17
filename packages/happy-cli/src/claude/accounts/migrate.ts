@@ -44,7 +44,8 @@ import {
   registryFilePath,
   sharedProjectsDir,
 } from './registry';
-import { KEYCHAIN_ACCOUNT, keychainService, usageCachePath } from './usageCache';
+import { KEYCHAIN_ACCOUNT, keychainService } from './loginStore';
+import { usageCachePath } from './usageCache';
 
 export type AccountLayoutMigration = {
   /** What this run moved out of the happy home, for display */

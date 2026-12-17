@@ -33,6 +33,7 @@ import {
 } from './registry';
 import {
   defaultLoginStoreDeps,
+  keychainService,
   loginDeadline,
   mergeLogin,
   readAccountLogin,
@@ -40,7 +41,7 @@ import {
   writeLogin,
   type LoginStoreDeps,
 } from './loginStore';
-import { OAUTH_CLIENT_ID, keychainService, readOAuthAccessToken } from './usageCache';
+import { OAUTH_CLIENT_ID, readOAuthAccessToken } from './tokenRefresh';
 import type { ClaudeAccount } from './types';
 
 export const DAY_MS = 24 * 3600_000;
