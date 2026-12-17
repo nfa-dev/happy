@@ -15,10 +15,12 @@ import {
   accountConfigDir,
   accountConfigDirFor,
   accountsRootDir,
+  autoStartAccountId,
   defaultClaudeConfigDir,
   findAccount,
   getActiveAccount,
   hasClaudeCredentials,
+  pinnedAccount,
   readAccountRegistry,
   sharedProjectsDir,
   updateAccountRegistry,
@@ -72,6 +74,12 @@ export async function handleAccountsCommand(args: string[]): Promise<void> {
     case 'use':
       await handleUse(args.slice(1));
       break;
+    case 'exclude':
+      await handleAutoSwitchMembership(args.slice(1), false);
+      break;
+    case 'include':
+      await handleAutoSwitchMembership(args.slice(1), true);
+      break;
     case 'auto':
       await handleAuto(args.slice(1));
       break;
@@ -94,8 +102,16 @@ ${chalk.bold('happy accounts')} - Manage multiple Claude logins
 
 ${chalk.bold('Usage:')}
   happy accounts add <id> [--label <text>]   Register an account and log in via claude
+       [--exclude]                           Leave it out of automatic switching from the start
   happy accounts list                        Show accounts and which one is active
-  happy accounts use <id>                    Make new sessions run under this account
+  happy accounts use <id>                    Make new sessions run under this account. One left out
+                                             of automatic switching is pinned: new sessions start
+                                             on it until \`happy accounts auto on\`, or until it hits
+                                             a usage limit and its sessions move on
+  happy accounts exclude <id>                Leave an account out of automatic switching: it is never
+                                             switched to or started on automatically, while its
+                                             login is still renewed and its usage tracked
+  happy accounts include <id>                Let automatic switching use the account again
   happy accounts login <id>                  (Re-)login an existing account
   happy accounts renew <id>                  Renew a login before it ends: a local guide page names
                                              the organization to pick and opens the Claude login
@@ -106,7 +122,8 @@ ${chalk.bold('Usage:')}
        [--auto-open on|off]                  Also open the guide page, once a day on weekdays
                                              09:00-19:00 (default on)
   happy accounts remove <id>                 Unregister an account (files are kept)
-  happy accounts auto [on|off]               Show or toggle automatic switching
+  happy accounts auto [on|off]               Show or toggle automatic switching. \`on\` also releases
+                                             a pin set by \`use\`
        [--threshold <0..1>]                  Default 0.85. auto/round-robin/dynamic: 5h utilization
                                              that triggers a switch. balance: utilization gap
                                              between accounts that triggers a rebalance.
@@ -132,12 +149,13 @@ ${chalk.gray('`happy auth logout` leaves them alone.')}
 async function handleAdd(args: string[]): Promise<void> {
   const id = args[0];
   if (!id || !ACCOUNT_ID_PATTERN.test(id)) {
-    console.error(chalk.red('Usage: happy accounts add <id> [--label <text>]'));
+    console.error(chalk.red('Usage: happy accounts add <id> [--label <text>] [--exclude]'));
     console.error(chalk.gray('  <id> must be lowercase letters, digits, - or _ (max 64 chars)'));
     process.exit(1);
   }
   const labelIndex = args.indexOf('--label');
   const label = labelIndex >= 0 ? args[labelIndex + 1] : undefined;
+  const excluded = args.includes('--exclude');
 
   const registry = await readAccountRegistry();
   if (findAccount(registry, id)) {
@@ -149,7 +167,7 @@ async function handleAdd(args: string[]): Promise<void> {
   ensureAccountDir(configDir);
   await updateAccountRegistry((r) => ({
     ...r,
-    accounts: [...r.accounts, { id, label, configDir, enabled: true, cooldownUntil: null, cooldownSetAt: null }],
+    accounts: [...r.accounts, { id, label, configDir, enabled: !excluded, cooldownUntil: null, cooldownSetAt: null }],
   }));
   // A previously removed account with the same id may have left usage/backoff
   // state behind — it describes a different login, so start clean.
@@ -157,6 +175,9 @@ async function handleAdd(args: string[]): Promise<void> {
   console.log(chalk.green(`✓ Registered account '${id}'`));
   console.log(chalk.gray(`  Config dir: ${configDir}`));
   console.log(chalk.gray(`  Session history: ${sharedProjectsDir()} (shared with every account)`));
+  if (excluded) {
+    console.log(chalk.gray('  Left out of automatic switching (happy accounts include to change that)'));
+  }
 
   console.log(chalk.blue('\nLogging in with claude (browser window will open)...\n'));
   const loggedIn = await runClaudeAuthLogin(configDir);
@@ -194,6 +215,7 @@ export function formatLoginEnds(deadline: number | null, leadDays: number, now =
 async function handleList(): Promise<void> {
   const registry = await readAccountRegistry();
   const active = getActiveAccount(registry);
+  const pinned = pinnedAccount(registry);
   const linkProblems = verifyAccountLinks(registry.accounts);
   const usageCache = await readUsageCache();
 
@@ -213,10 +235,12 @@ async function handleList(): Promise<void> {
       .filter(([, c]) => c.until > Date.now())
       .map(([scope, c]) => chalk.yellow(` · ${modelScopeLabel(scope, usageCache)} limit until ${new Date(c.until).toLocaleString()}`))
       .join('');
-    const disabled = account.enabled ? '' : chalk.gray(' · disabled');
+    const excluded = account.enabled
+      ? ''
+      : chalk.gray(' · excluded from auto-switch') + (pinned?.id === account.id ? chalk.cyan(' · pinned') : '');
     const usage = formatUsage(usageCache.accounts[account.id]);
     const ends = formatLoginEnds(loginDeadline((await readAccountLogin(account).catch(() => null))?.raw), registry.loginRenewal.leadDays);
-    console.log(`  ${marker} ${name}${label} — ${credentials}${ends}${cooldown}${modelCooldowns}${disabled}${usage}`);
+    console.log(`  ${marker} ${name}${label} — ${credentials}${ends}${cooldown}${modelCooldowns}${excluded}${usage}`);
     console.log(chalk.gray(`      ${accountConfigDir(account) ?? defaultClaudeConfigDir() + ' (machine default)'}`));
   }
   if (linkProblems.length > 0) {
@@ -228,7 +252,11 @@ async function handleList(): Promise<void> {
   const auto = registry.enabled
     ? chalk.green(`on (strategy: ${registry.strategy}, threshold: ${Math.round(registry.switchThreshold * 100)}%)`)
     : chalk.gray('off — enable with: happy accounts auto on');
-  console.log(`\n  Auto-switch: ${auto}\n`);
+  console.log(`\n  Auto-switch: ${auto}`);
+  if (registry.enabled && pinned) {
+    console.log(chalk.cyan(`  New sessions are pinned to '${pinned.id}' until it hits a usage limit (release with: happy accounts auto on)`));
+  }
+  console.log('');
 }
 
 async function handleAuto(args: string[]): Promise<void> {
@@ -256,13 +284,22 @@ async function handleAuto(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const registry = await updateAccountRegistry((r) => ({
-    ...r,
-    enabled: mode ? mode === 'on' : r.enabled,
-    switchThreshold: threshold ?? r.switchThreshold,
-    strategy: (strategy as 'auto' | 'round-robin' | 'dynamic' | 'balance' | undefined) ?? r.strategy,
-    guard: maxSwitches !== undefined ? { ...r.guard, maxSwitchesPer24h: maxSwitches } : r.guard,
-  }));
+  // `auto on` is the way back from `use`: an account left out of automatic
+  // switching that new sessions start on (a pin, or the excluded default login
+  // by absence) gives way to automatic selection
+  let released: string | null = null;
+  const registry = await updateAccountRegistry((r) => {
+    const updated = {
+      ...r,
+      enabled: mode ? mode === 'on' : r.enabled,
+      switchThreshold: threshold ?? r.switchThreshold,
+      strategy: (strategy as 'auto' | 'round-robin' | 'dynamic' | 'balance' | undefined) ?? r.strategy,
+      guard: maxSwitches !== undefined ? { ...r.guard, maxSwitchesPer24h: maxSwitches } : r.guard,
+    };
+    const startsOn = getActiveAccount(updated);
+    released = mode === 'on' && !startsOn.enabled ? startsOn.id : null;
+    return released ? { ...updated, activeAccountId: autoStartAccountId(updated) } : updated;
+  });
 
   const state = registry.enabled ? chalk.green('on') : chalk.gray('off');
   const thresholdMeaning = registry.strategy === 'balance' ? 'utilization gap between accounts' : 'of the 5h window';
@@ -272,6 +309,10 @@ async function handleAuto(args: string[]): Promise<void> {
   console.log(chalk.gray(`  Guards: no return within ${registry.guard.noReturnWithinSec}s, ${switchCap}`));
   if (registry.enabled && registry.accounts.length < 2) {
     console.log(chalk.yellow('  ⚠️  Only one account is registered — add more with: happy accounts add <id>'));
+  }
+  if (released) {
+    console.log(chalk.gray(`  Released the pin on '${released}': new sessions start where automatic switching puts them.`));
+    console.log(chalk.gray(`  Sessions still on '${released}' follow automatic switching from their next turn and never come back to it.`));
   }
   if (mode) {
     console.log(chalk.gray('  Applies to newly started sessions (running sessions pick it up at the next turn).'));
@@ -295,13 +336,56 @@ async function handleUse(args: string[]): Promise<void> {
   }
   // Explicitly choosing an account is a user override — drop any recorded
   // cooldown so a stale/spurious rate-limit mark can't immediately park it.
+  // An account left out of automatic switching becomes a pin, stored by id
+  // even for the default login: a null activeAccountId is never a pin.
+  const pin = !account.enabled;
   await updateAccountRegistry((r) => ({
     ...r,
-    activeAccountId: id === DEFAULT_ACCOUNT_ID ? null : id,
+    activeAccountId: id === DEFAULT_ACCOUNT_ID && !pin ? null : id,
     accounts: r.accounts.map(a => a.id === id ? { ...a, cooldownUntil: null, cooldownSetAt: null, modelCooldowns: undefined } : a),
   }));
   console.log(chalk.green(`✓ Active account: ${id}`));
-  console.log(chalk.gray('  Applies to newly started sessions. Running sessions keep their account.'));
+  if (pin) {
+    console.log(chalk.gray(`  '${id}' is left out of automatic switching, so new sessions are pinned to it until it hits a`));
+    console.log(chalk.gray('  usage limit, which moves its sessions on, or until: happy accounts auto on'));
+    console.log(chalk.gray('  Running sessions keep their account.'));
+  } else {
+    console.log(chalk.gray('  Applies to newly started sessions. Running sessions keep their account.'));
+  }
+}
+
+/** `exclude` / `include`: whether automatic switching may use the account (its `enabled` flag) */
+async function handleAutoSwitchMembership(args: string[], include: boolean): Promise<void> {
+  const id = args[0];
+  const command = include ? 'include' : 'exclude';
+  if (!id) {
+    console.error(chalk.red(`Usage: happy accounts ${command} <id>`));
+    process.exit(1);
+  }
+  const registry = await readAccountRegistry();
+  if (!findAccount(registry, id)) {
+    console.error(chalk.red(`Unknown account '${id}'. See: happy accounts list`));
+    process.exit(1);
+  }
+  // Leaving out the account new sessions follow now (an automatic switch put
+  // them there, or an earlier `use`) must not turn it into a pin: they go back
+  // to automatic selection
+  let movedOff = false;
+  await updateAccountRegistry((r) => {
+    const updated = { ...r, accounts: r.accounts.map(a => a.id === id ? { ...a, enabled: include } : a) };
+    movedOff = !include && findAccount(r, id)?.enabled !== false && getActiveAccount(r).id === id;
+    return movedOff ? { ...updated, activeAccountId: autoStartAccountId(updated) } : updated;
+  });
+  if (include) {
+    console.log(chalk.green(`✓ Automatic switching may use '${id}' again`));
+    return;
+  }
+  console.log(chalk.green(`✓ Left '${id}' out of automatic switching`));
+  console.log(chalk.gray('  Its login is still renewed and its usage tracked. Sessions are never switched to it or'));
+  console.log(chalk.gray(`  started on it automatically. To run new sessions on it: happy accounts use ${id}`));
+  if (movedOff) {
+    console.log(chalk.gray(`  New sessions no longer start on '${id}'. Running sessions keep their account.`));
+  }
 }
 
 async function handleLogin(args: string[]): Promise<void> {
@@ -417,11 +501,10 @@ async function handleRemove(args: string[]): Promise<void> {
     console.error(chalk.red(`Unknown account '${id}'`));
     process.exit(1);
   }
-  await updateAccountRegistry((r) => ({
-    ...r,
-    accounts: r.accounts.filter(a => a.id !== id),
-    activeAccountId: r.activeAccountId === id ? null : r.activeAccountId,
-  }));
+  await updateAccountRegistry((r) => {
+    const remaining = { ...r, accounts: r.accounts.filter(a => a.id !== id) };
+    return { ...remaining, activeAccountId: r.activeAccountId === id ? autoStartAccountId(remaining) : r.activeAccountId };
+  });
   await clearAccountUsageState(id);
   console.log(chalk.green(`✓ Removed account '${id}' from the registry`));
   const configDir = accountConfigDir(account);

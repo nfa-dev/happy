@@ -59,6 +59,8 @@ function writeFixture(): void {
     backoff: {},
     switches: [],
   }));
+  // The session runs on a, as applyActiveAccountToEnv leaves it at session start
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'a');
 }
 
 function activeAccountId(): string | null {
@@ -105,9 +107,11 @@ describe('parking', () => {
     expect(notify.mock.calls.at(-1)?.[0]).toMatch(/^All Claude accounts are rate-limited\. Parking until /);
     expect(activeAccountId()).toBe('a');
 
-    const started = Date.now();
+    const bFreesAt = JSON.parse(readFileSync(join(root, 'accounts.json'), 'utf8'))
+      .accounts.find((a: { id: string }) => a.id === 'b').cooldownUntil;
     expect(await controller.waitIfParked(new AbortController().signal)).toBe(true);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(B_FREES_IN_MS - 50);
+    // The hold lasts until b's reset, however long the rejection handling above took
+    expect(Date.now()).toBeGreaterThanOrEqual(bFreesAt);
     // Parking ended on b's reset; the session is still on a, blocked for an hour
     expect(activeAccountId()).toBe('a');
     expect(await controller.maybeSwitchAtTurnBoundary()).toBe(true);

@@ -31,6 +31,14 @@
  * account's own. When the window is spent on every account the session is
  * told so instead of parked: the reset can be days away, and every other
  * model keeps working meanwhile.
+ *
+ * Accounts left out of automatic switching (enabled: false) are never
+ * selected, but `accounts use` can pin new sessions to one (pinnedAccount).
+ * A session on the pinned account stays there until the account cannot run
+ * it anymore: no threshold trigger and no rebalancing, only a rejection, a
+ * cooldown or a spent model window moves it. A move forced by an account-level
+ * limit (a rejection or a cooldown) also releases the pin; other sessions'
+ * switches leave it alone, and `accounts auto on` releases it.
  */
 
 import { logger } from '@/ui/logger';
@@ -38,10 +46,12 @@ import { MODEL_SCOPED_WINDOW_ID, type UsageLimitsPatch } from '@/claude/utils/us
 import {
   DEFAULT_ACCOUNT_ID,
   accountConfigDir,
+  accountRunningInEnv,
   applyAccountConfigDirToEnv,
   findAccount,
   getActiveAccount,
   hasClaudeCredentials,
+  pinnedAccount,
   readAccountRegistry,
   updateAccountRegistry,
 } from './registry';
@@ -444,6 +454,11 @@ export function createAccountSwitchController(opts: {
   const park = (registry: ClaudeAccountSwitchSettings, now: number): void => {
     const resets: number[] = [];
     for (const account of registry.accounts) {
+      // An account left out of automatic switching freeing up ends nothing:
+      // the session could not move there
+      if (!account.enabled && account.id !== currentAccountId) {
+        continue;
+      }
       if (account.cooldownUntil != null && account.cooldownUntil > now) {
         resets.push(account.cooldownUntil);
       }
@@ -471,7 +486,11 @@ export function createAccountSwitchController(opts: {
       return null;
     }
     if (!currentAccountId) {
-      currentAccountId = getActiveAccount(registry).id;
+      // From the config dir this process runs under, not activeAccountId:
+      // `accounts use` and other sessions' switches move that while this
+      // session keeps its account — e.g. across a stretch in local mode, or
+      // while auto-switch was off, as this controller starts per remote phase
+      currentAccountId = (accountRunningInEnv(registry) ?? getActiveAccount(registry)).id;
     }
     const current = findAccount(registry, currentAccountId) ?? getActiveAccount(registry);
     return { registry, current, now: Date.now() };
@@ -500,7 +519,8 @@ export function createAccountSwitchController(opts: {
     /**
      * An account-level limit forces the move: when no candidate has room in
      * the model's window, take any candidate that is usable at all — the
-     * session can still run another model there.
+     * session can still run another model there. Leaving the pinned account
+     * this way also releases the pin.
      */
     fallBackToAccountLevel?: boolean;
     /** Nothing is selectable: park, warn, or let it be */
@@ -592,13 +612,24 @@ export function createAccountSwitchController(opts: {
         logger.debug('[accountSwitch] User config sync failed (continuing with switch)', e);
       }
     }
-    await updateAccountRegistry(r => ({
-      ...r,
-      activeAccountId: selection.account.id === DEFAULT_ACCOUNT_ID ? null : selection.account.id,
-      lastUsedIndex: selection.index,
-    }));
+    // A pin set by `accounts use` survives other sessions' switches. An
+    // account-level limit forcing a session off the pinned account releases
+    // it: new sessions follow automatic selection again. A spent model window
+    // (Fable) moves only that session, as other models still run there.
+    let pinReleased = false;
+    await updateAccountRegistry(r => {
+      const pin = pinnedAccount(r);
+      pinReleased = pin?.id === current.id && args.fallBackToAccountLevel === true;
+      return {
+        ...r,
+        activeAccountId: pin && !pinReleased
+          ? r.activeAccountId
+          : selection.account.id === DEFAULT_ACCOUNT_ID ? null : selection.account.id,
+        lastUsedIndex: selection.index,
+      };
+    });
     await recordAccountSwitch(current.id, selection.account.id, now);
-    opts.notify(`Account switch: ${current.id} → ${selection.account.id} (${args.reason})`);
+    opts.notify(`Account switch: ${current.id} → ${selection.account.id} (${args.reason}${pinReleased ? '; pin released' : ''})`);
     logger.debug(`[accountSwitch] ${current.id} → ${selection.account.id} (${args.reason})`);
     currentAccountId = selection.account.id;
     epochCounter++; // invalidates Layer 1 events still in flight from the old account's query
@@ -660,6 +691,10 @@ export function createAccountSwitchController(opts: {
       const { registry, current, now } = context;
       const cache = await readUsageCache();
       const modelScope = modelScopeFor(sessionModel, cache);
+      // On the account `accounts use` pinned, the session stays until the
+      // account cannot run it: the threshold trigger and rebalancing are off,
+      // and only a rejection, a cooldown or a spent model window moves it.
+      const pinned = pinnedAccount(registry)?.id === current.id;
 
       const fiveHour = windows.get('five_hour');
       const thresholdPct = registry.switchThreshold * 100;
@@ -689,9 +724,9 @@ export function createAccountSwitchController(opts: {
         && (modelWindow.resetsAt == null || modelWindow.resetsAt > now);
       const modelCooling = modelScope != null && modelCooldownActive(current, modelScope, cache.accounts[current.id], now);
       const modelBlocked = modelScope != null && (modelRejected || modelCooling || (modelUtilization ?? 0) >= 100);
-      const proactiveHit = modelScope
+      const proactiveHit = !pinned && (modelScope
         ? !balancing && modelUtilization != null && modelUtilization >= thresholdPct
-        : thresholdHit;
+        : thresholdHit);
       const proactiveApproaching = modelScope
         ? !balancing && modelUtilization != null && modelUtilization >= thresholdPct - PREFETCH_MARGIN_PCT
         : approaching;
@@ -723,8 +758,13 @@ export function createAccountSwitchController(opts: {
       }
       if (!proactiveHit && !rejectedWindow && !cooldownActive && !modelBlocked) {
         parkedUntil = 0;
-        if (balancing) {
+        if (balancing && !pinned) {
           return await attemptBalanceSwitch(registry, current, now, modelScope);
+        }
+        if (balancing) {
+          // No rebalancing while pinned, but every account's usage stays
+          // tracked the way rebalancing keeps it (TTL-gated)
+          scheduleUsageRefresh(registry.accounts);
         }
         return false;
       }
@@ -882,6 +922,9 @@ export function createAccountSwitchController(opts: {
  * `model` is the session's --model (daemon spawns pass the app's pick): a
  * model capped on its own weekly window (Fable) starts where that window has
  * the most room, never where it is spent.
+ *
+ * A pin (`accounts use` on an account left out of automatic switching) wins:
+ * new sessions start on the pinned account until the pin is released.
  */
 export async function applyBalanceStartAccount(model?: string): Promise<void> {
   try {
@@ -890,6 +933,7 @@ export async function applyBalanceStartAccount(model?: string): Promise<void> {
     if (!registry.enabled || registry.strategy !== 'balance' || registry.accounts.length < 2) return;
     const now = Date.now();
     scheduleUsageRefresh(registry.accounts); // fire-and-forget: never delay session start
+    if (pinnedAccount(registry)) return;
     const cache = await readUsageCache();
     const modelScope = modelScopeFor(model, cache);
     let best: { account: ClaudeAccount; utilization: number } | null = null;

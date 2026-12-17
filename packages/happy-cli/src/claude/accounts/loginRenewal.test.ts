@@ -451,6 +451,17 @@ describe('daemon watch', () => {
     expect(off.notes).toEqual([]);
   });
 
+  it('keeps watching an account left out of automatic switching: it stays logged in for manual use', async () => {
+    const { renewalTick } = await import('./loginRenewalWatch');
+    const w = await setup({
+      deadlines: { team2: NOW + DAY },
+      registry: { accounts: [{ id: 'default', configDir: null }, { id: 'team2', configDir: team2.configDir, enabled: false }] },
+    });
+    rmSync(join(root, 'login-renewal.json'), { force: true });
+    expect(await renewalTick(w.deps, true)).toBeNull();
+    expect(w.notes.map((n) => n.title)).toEqual([expect.stringMatching(/^Claude login ends .*: team2$/)]);
+  });
+
   it('watches only on a desktop', async () => {
     const { renewalWatchSupported } = await import('./loginRenewalWatch');
     expect(renewalWatchSupported({}, 'darwin')).toBe(true);
