@@ -1,22 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { Metadata } from './types';
 import {
-    getSessionNotificationBody,
-    getSessionNotificationCopy,
+    getSessionNotificationPayload,
     getSessionNotificationTitle,
+    type SessionNotificationKind,
 } from './pushNotifications';
 
-function makeMetadata(overrides: Partial<Metadata> = {}): Metadata {
-    return {
-        path: '/Users/test/projects/happy',
-        host: 'test-host',
-        homeDir: '/Users/test',
-        happyHomeDir: '/Users/test/.happy',
-        happyLibDir: '/Users/test/.happy/lib',
-        happyToolsDir: '/Users/test/.happy/tools',
-        ...overrides,
-    };
-}
+const KINDS: SessionNotificationKind[] = ['done', 'permission', 'question'];
 
 describe('getSessionNotificationTitle', () => {
     it('maps done notifications to a ready title', () => {
@@ -32,43 +21,27 @@ describe('getSessionNotificationTitle', () => {
     });
 });
 
-describe('getSessionNotificationBody', () => {
-    it('uses the session summary when available', () => {
-        const metadata = makeMetadata({
-            summary: {
-                text: 'Fix push notifications',
-                updatedAt: 1,
-            }
-        });
+describe('getSessionNotificationPayload', () => {
+    it.each(KINDS)('sends the fixed body for %s notifications', (kind) => {
+        const payload = getSessionNotificationPayload(kind, 'session-1');
 
-        expect(getSessionNotificationBody(metadata)).toBe('Fix push notifications');
+        expect(payload.title).toBe(getSessionNotificationTitle(kind));
+        expect(payload.body).toBe('Tap to open the session');
     });
 
-    it('falls back to the last path segment', () => {
-        const metadata = makeMetadata({
-            path: '/Users/test/projects/happy-cli',
-        });
+    it.each(KINDS)('routes %s notifications by session id and url only', (kind) => {
+        const { data } = getSessionNotificationPayload(kind, 'session-1');
 
-        expect(getSessionNotificationBody(metadata)).toBe('happy-cli');
+        expect(data).toEqual({
+            sessionId: 'session-1',
+            kind,
+            url: '/session/session-1',
+        });
     });
 
-    it('falls back to a generic label when metadata is missing', () => {
-        expect(getSessionNotificationBody(null)).toBe('Session');
-    });
-});
+    it('encodes the session id in the url', () => {
+        const { data } = getSessionNotificationPayload('done', 'a/b c');
 
-describe('getSessionNotificationCopy', () => {
-    it('returns the fixed title and session title body', () => {
-        const metadata = makeMetadata({
-            summary: {
-                text: 'Fix push notifications',
-                updatedAt: 1,
-            }
-        });
-
-        expect(getSessionNotificationCopy('done', metadata)).toEqual({
-            title: "It's ready!",
-            body: 'Fix push notifications',
-        });
+        expect(data.url).toBe('/session/a%2Fb%20c');
     });
 });

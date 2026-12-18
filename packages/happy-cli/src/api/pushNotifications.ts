@@ -1,7 +1,6 @@
 import axios from 'axios'
 import { logger } from '@/ui/logger'
 import { Expo, ExpoPushMessage } from 'expo-server-sdk'
-import type { Metadata } from './types'
 import { configuration } from '@/configuration'
 
 export interface PushToken {
@@ -13,34 +12,14 @@ export interface PushToken {
 
 export type SessionNotificationKind = 'done' | 'permission' | 'question'
 
-function getSessionTitle(metadata: Metadata | null | undefined): string {
-    const summaryText = metadata?.summary?.text?.trim()
-    if (summaryText) {
-        return summaryText
-    }
-
-    const path = metadata?.path?.trim()
-    if (!path) {
-        return 'Session'
-    }
-
-    const segments = path.split(/[\\/]/).filter(Boolean)
-    return segments[segments.length - 1] || 'Session'
-}
-
-function getSessionNotificationUrl(data: Record<string, any> | undefined): `/session/${string}` | null {
-    const sessionId = data?.sessionId
-    if (typeof sessionId !== 'string') {
-        return null
-    }
-
-    const trimmedSessionId = sessionId.trim()
-    if (!trimmedSessionId) {
-        return null
-    }
-
-    return `/session/${encodeURIComponent(trimmedSessionId)}`
-}
+/**
+ * Body of every session push. A push leaves the relay in plaintext (Expo, then
+ * APNs or FCM), and the relay fans the same title and body out to the account's
+ * connected clients, so a push carries nothing that describes the session: no
+ * summary, path or tool. Tapping it still opens the session, because the apps
+ * route by `sessionId` and `url` alone.
+ */
+const SESSION_NOTIFICATION_BODY = 'Tap to open the session'
 
 export function getSessionNotificationTitle(
     kind: SessionNotificationKind
@@ -55,19 +34,27 @@ export function getSessionNotificationTitle(
     }
 }
 
-export function getSessionNotificationBody(
-    metadata: Metadata | null | undefined
-): string {
-    return getSessionTitle(metadata)
-}
-
-export function getSessionNotificationCopy(
+/**
+ * Everything a session push sends: the title for its kind, the fixed body and
+ * the data the apps route by. The session itself is not an input, so nothing
+ * else about it can end up in a push.
+ */
+export function getSessionNotificationPayload(
     kind: SessionNotificationKind,
-    metadata: Metadata | null | undefined
-): { title: string; body: string } {
+    sessionId: string
+): {
+    title: string
+    body: string
+    data: { sessionId: string; kind: SessionNotificationKind; url: `/session/${string}` }
+} {
     return {
         title: getSessionNotificationTitle(kind),
-        body: getSessionNotificationBody(metadata),
+        body: SESSION_NOTIFICATION_BODY,
+        data: {
+            sessionId,
+            kind,
+            url: `/session/${encodeURIComponent(sessionId)}`,
+        },
     }
 }
 
@@ -248,30 +235,13 @@ export class PushNotificationClient {
     /**
      * Routes session-event pushes through the server so it can apply
      * presence-based suppression (active desktop/web, mobile foreground).
-     * Falls back to direct Expo send only when sessionId is missing — that
-     * shouldn't happen for session notifications but guards against regressions.
+     * Only the kind and the session id go in; see SESSION_NOTIFICATION_BODY.
      */
     sendSessionNotification(params: {
         kind: SessionNotificationKind
-        metadata: Metadata | null | undefined
-        data?: Record<string, any>
+        sessionId: string
     }): void {
-        const { title, body } = getSessionNotificationCopy(params.kind, params.metadata)
-        const sessionTitle = getSessionNotificationBody(params.metadata)
-        const url = getSessionNotificationUrl(params.data)
-        const payloadData = {
-            ...params.data,
-            kind: params.kind,
-            sessionTitle,
-            ...(url ? { url } : {}),
-        }
-
-        const sessionId = typeof params.data?.sessionId === 'string' ? params.data.sessionId : null
-        if (!sessionId) {
-            logger.debug('[PUSH] sendSessionNotification: missing sessionId, falling back to direct send')
-            this.sendToAllDevices(title, body, payloadData)
-            return
-        }
+        const { title, body, data } = getSessionNotificationPayload(params.kind, params.sessionId)
 
         void (async () => {
             try {
@@ -281,12 +251,12 @@ export class PushNotificationClient {
                     delivered?: number
                     reason?: string
                 }>(
-                    `${this.baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/push-event`,
+                    `${this.baseUrl}/v1/sessions/${encodeURIComponent(params.sessionId)}/push-event`,
                     {
                         kind: params.kind,
                         title,
                         body,
-                        data: payloadData,
+                        data,
                     },
                     {
                         headers: {

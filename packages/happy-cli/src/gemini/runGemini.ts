@@ -305,12 +305,7 @@ export async function runGemini(opts: {
     try {
       api.push().sendSessionNotification({
         kind: 'done',
-        metadata: session.getMetadata(),
-        data: {
-          sessionId: session.sessionId,
-          type: 'ready',
-          provider: 'gemini',
-        }
+        sessionId: session.sessionId,
       });
     } catch (pushError) {
       logger.debug('[Gemini] Failed to send ready push', pushError);

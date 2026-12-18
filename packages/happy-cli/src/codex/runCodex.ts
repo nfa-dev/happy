@@ -368,12 +368,7 @@ export async function runCodex(opts: {
         try {
             api.push().sendSessionNotification({
                 kind: 'done',
-                metadata: session.getMetadata(),
-                data: {
-                    sessionId: session.sessionId,
-                    type: 'ready',
-                    provider: 'codex',
-                }
+                sessionId: session.sessionId,
             });
         } catch (pushError) {
             logger.debug('[Codex] Failed to send ready push', pushError);
