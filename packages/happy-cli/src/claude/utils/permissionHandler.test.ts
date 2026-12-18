@@ -150,12 +150,11 @@ describe('PermissionHandler', () => {
                 toolUseId: 'toolu_shared',
             },
         });
-        expect(sendSessionNotification).toHaveBeenNthCalledWith(1, expect.objectContaining({
-            data: expect.objectContaining({ requestId: 'agent-a:toolu_shared' }),
-        }));
-        expect(sendSessionNotification).toHaveBeenNthCalledWith(2, expect.objectContaining({
-            data: expect.objectContaining({ requestId: 'agent-b:toolu_shared' }),
-        }));
+        // One push per request, and a push names nothing but the session.
+        expect(sendSessionNotification.mock.calls).toEqual([
+            [{ kind: 'permission', sessionId: 'happy-session-1' }],
+            [{ kind: 'permission', sessionId: 'happy-session-1' }],
+        ]);
 
         const respondToPermission = getPermissionResponseHandler(handlers);
         await respondToPermission({

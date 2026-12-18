@@ -224,14 +224,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             notifiedQuestionToolCalls.add(toolCallId);
             session.api.push().sendSessionNotification({
                 kind: 'question',
-                metadata: session.client.getMetadata(),
-                data: {
-                    sessionId: session.client.sessionId,
-                    tool: 'AskUserQuestion',
-                    toolCallId,
-                    type: 'question_request',
-                    provider: 'claude',
-                }
+                sessionId: session.client.sessionId,
             });
         }
 
@@ -642,12 +635,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         if (status !== 'failed' && !info?.rateLimited && !pending && session.queue.size() === 0) {
                             session.api.push().sendSessionNotification({
                                 kind: 'done',
-                                metadata: session.client.getMetadata(),
-                                data: {
-                                    sessionId: session.client.sessionId,
-                                    type: 'ready',
-                                    provider: 'claude',
-                                }
+                                sessionId: session.client.sessionId,
                             });
                         }
                     },
