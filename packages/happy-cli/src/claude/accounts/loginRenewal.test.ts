@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { request } from 'node:http';
 import { join } from 'node:path';
+import { Script } from 'node:vm';
 import type { ClaudeAccount } from './types';
 
 // Sandbox the home dir, the happy home and the accounts root before registry.ts
@@ -475,10 +476,24 @@ describe('daemon watch', () => {
 
 describe('guide page', () => {
   const guideFetch = (url: string, init: RequestInit = {}) => fetch(url, { ...init, headers: { 'X-Happy-Guide': '1', ...(init.headers as Record<string, string> ?? {}) } });
+  const pressStart = (url: string) => guideFetch(`${url}start`, { method: 'POST' });
+  type Status = { phase: string; attempt: number; retryable: boolean; openUntil: number; [key: string]: unknown };
+  /** Poll the page's status until it shows `phase` for login number `attempt` */
+  const waitForGuide = async (getUrl: () => string, phase: string, attempt: number): Promise<Status> => {
+    for (let i = 0; i < 400; i++) {
+      const url = getUrl();
+      if (url) {
+        const st = await (await guideFetch(`${url}status`)).json() as Status;
+        if (st.phase === phase && st.attempt === attempt) return st;
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`guide never reached ${phase}/${attempt}`);
+  };
 
   it('serves the page and its status only under its random path on 127.0.0.1, to callers sending the guide header', async () => {
     const { startGuideServer } = await import('./renewGuide');
-    const guide = await startGuideServer({ accountId: 'team2', expected: { orgUuid: 'org-beta', orgName: 'TEAM_BETA', email: EMAIL }, deadlineBefore: NOW + DAY, upNext: ['default'] });
+    const guide = await startGuideServer({ accountId: 'team2', expected: { orgUuid: 'org-beta', orgName: 'TEAM_BETA', email: EMAIL }, deadlineBefore: NOW + DAY, upNext: ['default'], openUntil: NOW + DAY });
     try {
       expect(guide.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/$/);
       const page = await fetch(guide.url);
@@ -490,6 +505,7 @@ describe('guide page', () => {
       const origin = new URL(guide.url).origin;
       expect((await fetch(`${origin}/wrong/status`, { headers: { 'X-Happy-Guide': '1' } })).status).toBe(404);
       expect((await fetch(`${guide.url}status`)).status).toBe(403);
+      expect((await fetch(`${guide.url}start`, { method: 'POST' })).status).toBe(403);
       // fetch cannot set Host: a DNS-rebound page reaches the server under another name
       const rebound = await new Promise<number>((resolve, reject) => {
         const u = new URL(`${guide.url}status`);
@@ -498,41 +514,49 @@ describe('guide page', () => {
       });
       expect(rebound).toBe(421);
       let status = await (await guideFetch(`${guide.url}status`)).json();
-      expect(status).toMatchObject({ accountId: 'team2', orgName: 'TEAM_BETA', upNext: ['default'], phase: 'starting', loginUrl: null });
+      expect(status).toMatchObject({ accountId: 'team2', orgName: 'TEAM_BETA', upNext: ['default'], phase: 'idle', attempt: 0, loginUrl: null, openUntil: NOW + DAY });
+      // Nothing waits for the button on a bare server, so a press is refused
+      expect((await pressStart(guide.url)).status).toBe(409);
       guide.setLoginUrl('https://claude.com/login');
       status = await (await guideFetch(`${guide.url}status`)).json();
       expect(status).toMatchObject({ phase: 'ready', loginUrl: 'https://claude.com/login' });
-      expect((await guideFetch(`${guide.url}retry`, { method: 'POST' })).status).toBe(409);
+      // A wait that runs out tells the page it is closing, before the server goes
+      expect(await guide.waitStart(0, async () => {})).toBe(false);
+      status = await (await guideFetch(`${guide.url}status`)).json();
+      expect(status).toMatchObject({ phase: 'closed', loginUrl: null, retryable: false });
     } finally {
       await guide.close();
     }
     await expect(fetch(guide.url)).rejects.toThrow();
   });
 
-  it('runs the login again on "Try again" after a login for another organization, then shows the result and closes', async () => {
+  it('serves a page whose script parses', async () => {
+    const { guidePage } = await import('./renewGuide');
+    const html = guidePage('n0nce');
+    const open = '<script nonce="n0nce">';
+    const script = html.slice(html.indexOf(open) + open.length, html.indexOf('</script>'));
+    expect(script).toContain("call('start', 'POST')");
+    expect(() => new Script(script)).not.toThrow();
+  });
+
+  it('starts no login before the button, runs one per press, and closes after the result', async () => {
     const { renewWithGuide } = await import('./renewGuide');
     const credentials = join(root, 'team2', '.credentials.json');
     writeFileSync(credentials, JSON.stringify(login('old49', NOW + DAY)));
     const h = await harness({ platform: 'linux', approval: { org: ORG_ALPHA, token: 'wrong', deadline: NOW + 28 * DAY } });
     let guideUrl = '';
     const pending = renewWithGuide(team2, { upNext: ['default'], openPage: async (u) => { guideUrl = u; } }, h.deps);
-    const waitFor = async (phase: string, attempt: number) => {
-      for (let i = 0; i < 200; i++) {
-        if (guideUrl) {
-          const st = await (await guideFetch(`${guideUrl}status`)).json() as { phase: string; attempt: number };
-          if (st.phase === phase && st.attempt === attempt) return st;
-        }
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      throw new Error(`guide never reached ${phase}/${attempt}`);
-    };
-    const first = await waitFor('done', 1);
+    const idle = await waitForGuide(() => guideUrl, 'idle', 0);
+    expect(idle).toMatchObject({ retryable: false, loginUrl: null, upNext: ['default'] });
+    expect(h.calls.spawned).toHaveLength(0); // claude only starts when the button is pressed
+    expect((await pressStart(guideUrl)).status).toBe(200);
+    const first = await waitForGuide(() => guideUrl, 'done', 1);
     expect(first).toMatchObject({ retryable: true, outcome: { result: 'org_mismatch', approvedOrg: 'TEAM_ALPHA' } });
     expect(h.calls.revoked).toEqual(['rt-wrong']);
     expect(h.calls.opened).toEqual([]); // the login page is never opened by happy: the guide's button does
     h.setApproval({ org: ORG_BETA, token: 'new49', deadline: NOW + 28 * DAY });
-    expect((await guideFetch(`${guideUrl}retry`, { method: 'POST' })).status).toBe(200);
-    const second = await waitFor('done', 2);
+    expect((await pressStart(guideUrl)).status).toBe(200);
+    const second = await waitForGuide(() => guideUrl, 'done', 2);
     expect(second).toMatchObject({ retryable: false, outcome: { result: 'renewed', deadlineAfter: NOW + 28 * DAY } });
     const outcome = await pending;
     expect(outcome.result).toBe('renewed');
@@ -540,6 +564,46 @@ describe('guide page', () => {
     expect(h.calls.spawned).toHaveLength(2);
     await expect(fetch(guideUrl)).rejects.toThrow();
     expect(leftoverRenewDirs()).toEqual([]);
+  });
+
+  it('keeps taking the button after a login timed out, until the page itself runs out of time', async () => {
+    const { renewWithGuide } = await import('./renewGuide');
+    writeFileSync(join(root, 'team2', '.credentials.json'), JSON.stringify(login('old49', NOW + DAY)));
+    const h = await harness({ platform: 'linux', approval: { org: ORG_BETA, token: 'new49', deadline: NOW + 28 * DAY }, hang: true });
+    let guideUrl = '';
+    const pending = renewWithGuide(team2, { openPage: async (u) => { guideUrl = u; } }, h.deps);
+    await waitForGuide(() => guideUrl, 'idle', 0);
+    expect((await pressStart(guideUrl)).status).toBe(200);
+    await waitForGuide(() => guideUrl, 'ready', 1);
+    expect((await pressStart(guideUrl)).status).toBe(409); // a login already waits for its approval
+    h.fireTimeout(); // nobody approved within the login's wait
+    const first = await waitForGuide(() => guideUrl, 'done', 1);
+    expect(first).toMatchObject({ retryable: true, outcome: { result: 'timeout' } });
+    // Still served and still taking the button: no short retry window closes the page meanwhile
+    expect((await pressStart(guideUrl)).status).toBe(200);
+    await waitForGuide(() => guideUrl, 'ready', 2);
+    h.fireTimeout();
+    await waitForGuide(() => guideUrl, 'done', 2);
+    h.fireTimeout(); // the page's own wait runs out
+    expect((await pending).result).toBe('timeout');
+    expect(h.calls.spawned).toHaveLength(2);
+    expect(h.calls.killed).toBe(2);
+    await expect(fetch(guideUrl)).rejects.toThrow();
+    expect(leftoverRenewDirs()).toEqual([]);
+  });
+
+  it('starts nothing and ends as not approved in time when the button is never pressed', async () => {
+    const { renewWithGuide } = await import('./renewGuide');
+    writeFileSync(join(root, 'team2', '.credentials.json'), JSON.stringify(login('old49', NOW + DAY)));
+    const h = await harness({ platform: 'linux', approval: { org: ORG_BETA, token: 'new49', deadline: NOW + 28 * DAY } });
+    let guideUrl = '';
+    const pending = renewWithGuide(team2, { openPage: async (u) => { guideUrl = u; } }, h.deps);
+    const idle = await waitForGuide(() => guideUrl, 'idle', 0);
+    expect(idle.openUntil).toBeGreaterThan(Date.now() + 11 * 3600_000); // waits a working day
+    h.fireTimeout();
+    expect(await pending).toMatchObject({ result: 'timeout', deadlineBefore: NOW + DAY });
+    expect(h.calls.spawned).toHaveLength(0);
+    await expect(fetch(guideUrl)).rejects.toThrow();
   });
 
   it('does not open a page for an account without a login', async () => {

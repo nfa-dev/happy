@@ -49,7 +49,7 @@ const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 const REVOKE_URL = 'https://platform.claude.com/v1/oauth/token/revoke';
 const FETCH_TIMEOUT_MS = 10_000;
 const URL_WAIT_MS = 30_000;
-/** How long a login opened by the daemon waits for the approval */
+/** How long a started login waits for the approval (the guide starts one when its button is pressed) */
 export const BACKGROUND_LOGIN_TIMEOUT_MS = 30 * 60_000;
 /** A login that has already ended can still be renewed for a day (a new login is the fix) */
 export const AFTER_DEADLINE_MS = DAY_MS;
