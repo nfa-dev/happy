@@ -151,21 +151,28 @@ describe('modelModeOptions', () => {
         expect(models.map((model) => model.key)).toEqual([
             'claude-fable-5-1',
             'claude-fable-5',
+            'claude-opus-5-6',
             'claude-opus-5-5',
             'claude-opus-5-5[1m]',
             'claude-opus-5',
             'claude-opus-5[1m]',
+            'claude-sonnet-5-6',
             'claude-sonnet-5',
         ]);
         expect(models.map((model) => model.name)).toEqual([
             'Fable 5.1',
             'Fable 5',
+            'Opus 5.6',
             'Opus 5.5',
             'Opus 5.5 [1M]',
             'Opus 5',
             'Opus 5 [1M]',
+            'Sonnet 5.6',
             'Sonnet 5',
         ]);
+        // The 5.6 models run with a 1M window under the plain ID, so they have
+        // no `[1m]` twin.
+        expect(models.some((model) => model.key === 'claude-opus-5-6[1m]' || model.key === 'claude-sonnet-5-6[1m]')).toBe(false);
         // No `default model` row, and no alias keys: an alias would silently
         // resolve to an older model than the row claims.
         expect(models.some((model) => model.key === 'default')).toBe(false);
@@ -194,7 +201,7 @@ describe('modelModeOptions', () => {
     it('offers claude the SDK effort union for every model', () => {
         // Claude's scale belongs to the SDK, not the model: an unreachable level
         // is silently downgraded, so every model gets the same list.
-        for (const model of ['claude-fable-5-1', 'claude-fable-5', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5']) {
+        for (const model of ['claude-fable-5-1', 'claude-fable-5', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-6', 'claude-sonnet-5']) {
             const keys = getEffortLevelsForModel('claude', model).map((level) => level.key);
             expect(keys).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
             // Claude's floor is `low`; there is no off.
