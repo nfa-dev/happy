@@ -168,14 +168,23 @@ export function getGeminiPermissionModes(translate: Translate): PermissionMode[]
 // Claude Code accepts (`claude --model 'claude-opus-5[1m]'`) and selects the
 // 1M-context variant; unknown bracket models are rejected, so the suffix is
 // honored rather than silently dropped (#1721).
+//
+// Opus 5.6 and Sonnet 5.6 get a single row each: Claude Code runs both plain
+// IDs with a 1M window (2.1.310, 2.1.337, 2.1.348 and 2.1.357 all report a
+// 1,000,000-token context and 128K output), so a `[1m]` row would only
+// duplicate them. The plain IDs also work on bundled Claude Code builds older
+// than the 5.6 release, which still resolve the `opus` and `sonnet` aliases
+// to 5.5.
 export function getClaudeModelModes(): ModelMode[] {
     return [
         { key: 'claude-fable-5-1', name: 'Fable 5.1', description: '1M context', providerId: 'anthropic', providerName: 'Anthropic' },
         { key: 'claude-fable-5', name: 'Fable 5', description: null, providerId: 'anthropic', providerName: 'Anthropic' },
+        { key: 'claude-opus-5-6', name: 'Opus 5.6', description: '1M context', providerId: 'anthropic', providerName: 'Anthropic' },
         { key: 'claude-opus-5-5', name: 'Opus 5.5', description: null, providerId: 'anthropic', providerName: 'Anthropic' },
         { key: 'claude-opus-5-5[1m]', name: 'Opus 5.5 [1M]', description: '1M context', providerId: 'anthropic', providerName: 'Anthropic' },
         { key: 'claude-opus-5', name: 'Opus 5', description: null, providerId: 'anthropic', providerName: 'Anthropic' },
         { key: 'claude-opus-5[1m]', name: 'Opus 5 [1M]', description: '1M context', providerId: 'anthropic', providerName: 'Anthropic' },
+        { key: 'claude-sonnet-5-6', name: 'Sonnet 5.6', description: '1M context', providerId: 'anthropic', providerName: 'Anthropic' },
         { key: 'claude-sonnet-5', name: 'Sonnet 5', description: null, providerId: 'anthropic', providerName: 'Anthropic' },
     ];
 }
