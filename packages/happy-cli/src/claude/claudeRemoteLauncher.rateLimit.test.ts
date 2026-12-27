@@ -39,6 +39,10 @@ vi.mock('./utils/permissionHandler', () => ({
 }));
 
 const MODE = { permissionMode: 'default', model: 'claude-opus-5-5' };
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** The same queue item on another model */
+const onSonnet = (message: string) => ({ message, mode: { ...MODE, model: 'claude-sonnet-5-5' }, hash: 'sonnet' });
 
 function controller() {
     return {
@@ -51,10 +55,10 @@ function controller() {
     };
 }
 
-function fixture(texts: string[]) {
+function fixture(sent: Array<string | { message: string; mode?: typeof MODE; hash?: string; attachments?: unknown[] }>) {
     const handlers = new Map<string, () => Promise<void>>();
     const state: ClaudeSessionProtocolState = { currentTurnId: null };
-    const items = texts.map(text => ({ message: text, mode: MODE, hash: 'mode', isolate: false }));
+    const items = sent.map(item => ({ mode: MODE, hash: 'mode', isolate: false, ...(typeof item === 'string' ? { message: item } : item) }));
     const notification = vi.fn();
     const session = {
         sessionId: 'fixture-session', path: '/fixture/project', hookSettingsPath: '/fixture/settings.json',
@@ -289,5 +293,95 @@ describe('claudeRemoteLauncher rate-limited instructions', () => {
         await claudeRemoteLauncher(session as any);
         expect(dispatched).toEqual(['X', 'X', 'X', 'X', 'Y']);
         expect(events()).toContain('Instruction was rate-limited 3 times across accounts — automatic retry stopped. Send it again to retry.');
+    });
+
+    it('re-runs an instruction with its images', async () => {
+        const { session, stop } = fixture([{ message: 'X', attachments: [{ name: 'image.png', mimeType: 'image/png', data: PNG }] }]);
+        mocks.ctl.handleMidTurnRejection.mockResolvedValue(true);
+        const dispatched: unknown[] = [];
+        vi.mocked(claudeRemote)
+            .mockImplementationOnce(rateLimitedQuery(dispatched, { midTurnSwitch: true }))
+            .mockImplementationOnce(async (opts: any) => {
+                dispatched.push((await opts.nextMessage())?.message ?? null);
+                stop();
+            });
+        await claudeRemoteLauncher(session as any);
+        const blocks = [
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG.toString('base64') } },
+            { type: 'text', text: 'X' },
+        ];
+        expect(dispatched).toEqual([blocks, blocks]);
+    });
+
+    it('starts a new query for a model switch right after a re-run instruction', async () => {
+        const { session, stop } = fixture(['X', onSonnet('Y')]);
+        mocks.ctl.handleMidTurnRejection.mockResolvedValue(true);
+        const dispatched: unknown[] = [];
+        vi.mocked(claudeRemote)
+            .mockImplementationOnce(rateLimitedQuery(dispatched, { midTurnSwitch: true }))
+            .mockImplementationOnce(async (opts: any) => {
+                dispatched.push((await opts.nextMessage())?.message ?? null); // X, under the new account
+                await opts.onReady();
+                dispatched.push(await opts.nextMessage()); // Y needs another model: end this query
+            })
+            .mockImplementationOnce(async (opts: any) => {
+                const next = await opts.nextMessage();
+                dispatched.push(next?.message ?? null, next?.mode.model);
+                stop();
+            });
+        await claudeRemoteLauncher(session as any);
+        expect(dispatched).toEqual(['X', 'X', null, 'Y', 'claude-sonnet-5-5']);
+    });
+
+    it('forgets the rejected instruction once the user moves on to another model', async () => {
+        const { session, stop, events } = fixture(['X', onSonnet('Y'), onSonnet('Z')]);
+        mocks.ctl.maybeSwitchAtTurnBoundary
+            .mockResolvedValueOnce(false) // dispatching X
+            .mockResolvedValueOnce(false) // after X's 429: nowhere to go, Y ends the query
+            .mockResolvedValueOnce(false) // dispatching Y
+            .mockResolvedValueOnce(true)  // later the account changes for another reason
+            .mockResolvedValue(false);
+        const dispatched: unknown[] = [];
+        vi.mocked(claudeRemote)
+            .mockImplementationOnce(async (opts: any) => {
+                await rateLimitedQuery(dispatched, { midTurnSwitch: false })(opts);
+                dispatched.push(await opts.nextMessage()); // the model switch: null
+            })
+            .mockImplementationOnce(async (opts: any) => {
+                dispatched.push((await opts.nextMessage())?.message ?? null); // Y; its turn ends without a result
+            })
+            .mockImplementationOnce(async (opts: any) => {
+                dispatched.push(await opts.nextMessage()); // the account switch: null
+            })
+            .mockImplementationOnce(async (opts: any) => {
+                dispatched.push((await opts.nextMessage())?.message ?? null);
+                stop();
+            });
+        await claudeRemoteLauncher(session as any);
+        expect(dispatched).toEqual(['X', null, 'Y', null, 'Z']);
+        expect(events().some(e => e.startsWith('Retrying'))).toBe(false);
+    });
+
+    it('gives an instruction held for a model switch its own retry budget', async () => {
+        const { session, stop, events } = fixture(['X', onSonnet('Y')]);
+        mocks.ctl.handleMidTurnRejection.mockResolvedValue(true);
+        const dispatched: unknown[] = [];
+        let runs = 0;
+        vi.mocked(claudeRemote).mockImplementation(async (opts: any) => {
+            runs++;
+            if (runs === 4) { // X uses up its three retries, then completes
+                dispatched.push((await opts.nextMessage())?.message ?? null);
+                await opts.onReady();
+                dispatched.push(await opts.nextMessage()); // the model switch: null
+            } else if (runs <= 5) { // X rejected three times, later Y rejected once
+                await rateLimitedQuery(dispatched, { midTurnSwitch: true })(opts);
+            } else {
+                dispatched.push((await opts.nextMessage())?.message ?? null);
+                stop();
+            }
+        });
+        await claudeRemoteLauncher(session as any);
+        expect(dispatched).toEqual(['X', 'X', 'X', 'X', null, 'Y', 'Y']);
+        expect(events().some(e => e.includes('automatic retry stopped'))).toBe(false);
     });
 });
