@@ -31,6 +31,12 @@ interface PermissionsField {
     allowedTools?: string[];
 }
 
+/**
+ * An instruction as it came off the queue. Held and re-run instructions keep
+ * this form, so each dispatch knows its mode hash and converts its own images.
+ */
+type QueuedInstruction = NonNullable<Awaited<ReturnType<Session['queue']['waitForMessagesAndGetAsString']>>>;
+
 export async function claudeRemoteLauncher(session: Session): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
 
@@ -331,10 +337,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     }
 
     try {
-        let pending: {
-            message: MessageParam['content'];
-            mode: EnhancedMode;
-        } | null = null;
+        let pending: QueuedInstruction | null = null;
 
         // Reactive account switch (Phase 3): when an account-level rate limit
         // (or, in a Fable session, the Fable limit) rejects the turn in
@@ -342,7 +345,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // flag aborts the query, and the interrupted instruction is re-injected
         // via `pending` so the restarted query re-runs it under the new account.
         let accountSwitchRestart = false;
-        let lastDispatched: { message: MessageParam['content']; mode: EnhancedMode } | null = null;
+        let lastDispatched: QueuedInstruction | null = null;
         let reinjectCount = 0;
         const MAX_REINJECTIONS_PER_INSTRUCTION = 3;
         // Re-inject only turns that never produced a result: if the (rejected)
@@ -356,7 +359,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // It is dispatched again once the session can run it: after an account
         // switch, or when parking ends. Without either it is not repeated on the
         // account that just rejected it.
-        let rateLimitedInstruction: { message: MessageParam['content']; mode: EnhancedMode } | null = null;
+        let rateLimitedInstruction: QueuedInstruction | null = null;
         const queueRateLimitedRetry = (why: string): boolean => {
             const retry = rateLimitedInstruction;
             rateLimitedInstruction = null;
@@ -460,44 +463,48 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         if (held && !controller.signal.aborted) {
                             queueRateLimitedRetry('rate limit lifted');
                         }
-                        if (pending) {
-                            let p = pending;
-                            pending = null;
-                            permissionHandler.handleModeChange(p.mode.permissionMode);
-                            lastDispatched = p;
-                            resultReceivedSinceDispatch = false;
-                            return p;
-                        }
 
-                        let msg = await session.queue.waitForMessagesAndGetAsString(controller.signal);
+                        // An instruction held in `pending` (mode change, account
+                        // switch, retry) has already crossed its query boundary
+                        // and starts this query. It is dispatched like one fresh
+                        // from the queue: its mode is the one the next instruction
+                        // is compared against, and its images still need converting.
+                        const replay = pending;
+                        pending = null;
+                        const msg = replay ?? await session.queue.waitForMessagesAndGetAsString(controller.signal);
 
-                        // Check if mode has changed
                         if (msg) {
-                            if ((modeHash && msg.hash !== modeHash) || msg.isolate) {
-                                logger.debug('[remote]: mode has changed, pending message');
-                                pending = msg;
-                                // The restart drops the process's scheduled wakeups:
-                                // carry them over, unless the session is being reset.
-                                if (parseSpecialCommand(msg.message).type === 'clear') {
-                                    session.cronRestorer?.discard('/clear');
-                                } else {
-                                    restoreSessionCrons('mode change', 'The mode change');
+                            if (!replay) {
+                                // A fresh instruction resets the reactive-retry budget
+                                // and supersedes the rejected one, whether it joins
+                                // this query or is held for the next.
+                                reinjectCount = 0;
+                                rateLimitedInstruction = null;
+                                // Self-heal: a fresh instruction always begins a new turn.
+                                // If a previous turn is somehow still open (a path that
+                                // missed its turn-end), close it now — ordered ahead of
+                                // the new turn's first message. No-op after a normal end.
+                                // Not applied to `pending` replays: a mid-turn
+                                // account-switch retry deliberately continues its turn.
+                                closeTurnOrdered('completed', 'dangling turn closed before dispatch');
+
+                                // Check if mode has changed
+                                if ((modeHash && msg.hash !== modeHash) || msg.isolate) {
+                                    logger.debug('[remote]: mode has changed, pending message');
+                                    pending = msg;
+                                    // The restart drops the process's scheduled wakeups:
+                                    // carry them over, unless the session is being reset.
+                                    if (parseSpecialCommand(msg.message).type === 'clear') {
+                                        session.cronRestorer?.discard('/clear');
+                                    } else {
+                                        restoreSessionCrons('mode change', 'The mode change');
+                                    }
+                                    return null;
                                 }
-                                return null;
                             }
                             modeHash = msg.hash;
                             mode = msg.mode;
                             permissionHandler.handleModeChange(mode.permissionMode);
-                            // A fresh instruction resets the reactive-retry budget
-                            // (re-injections replay through `pending`, not here).
-                            reinjectCount = 0;
-                            // Self-heal: a fresh instruction always begins a new turn.
-                            // If a previous turn is somehow still open (a path that
-                            // missed its turn-end), close it now — ordered ahead of
-                            // the new turn's first message. No-op after a normal end.
-                            // Not applied to `pending` replays above: a mid-turn
-                            // account-switch retry deliberately continues its turn.
-                            closeTurnOrdered('completed', 'dangling turn closed before dispatch');
 
                             // Per-message attachments are already claimed by the message
                             // when it was pushed onto the queue, so there is no race window
@@ -532,23 +539,21 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 logger.debug(`[remote] Combined ${contentBlocks.length - 1} image(s) with text message`);
                                 content = contentBlocks;
                             }
-                            const dispatch = { message: content, mode: msg.mode };
 
                             // The boundary check above ran before this instruction's
                             // model was known. When it moves the session onto a model
                             // capped on its own weekly window (a first Fable
                             // instruction), check again rather than dispatch into a
                             // window that is already spent.
-                            if (accountSwitch.noteModel(msg.mode.model) && await accountSwitch.maybeSwitchAtTurnBoundary()) {
-                                pending = dispatch;
+                            if (!replay && accountSwitch.noteModel(msg.mode.model) && await accountSwitch.maybeSwitchAtTurnBoundary()) {
+                                pending = msg;
                                 restoreSessionCrons('account switch', 'The account switch');
                                 return null;
                             }
 
-                            lastDispatched = dispatch;
+                            lastDispatched = msg;
                             resultReceivedSinceDispatch = false;
-                            rateLimitedInstruction = null; // a new instruction supersedes the rejected one
-                            return lastDispatched;
+                            return { message: content, mode: msg.mode };
                         }
 
                         // Exit
